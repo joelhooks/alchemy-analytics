@@ -82,4 +82,137 @@ FROM requests
 GROUP BY service, path;
 ```
 
-These queries use Cloudflare's documented JSON and aggregate functions. They have not been run against a live catalog from this repository.
+The queries above use Cloudflare's documented JSON and aggregate functions. They have not been run against a live catalog from this repository.
+
+## Wide events
+
+Rows written through `alchemy-analytics/wide`. Replace `acme`, the time window and the example values. These were run on Basin's live engine on 2026-12-24, over made-up rows.
+
+Always filter by tenant, and return it. When several customers share a table, check it again on every row that comes back.
+
+### Who is being refused, and why
+
+```sql
+WITH wide AS (
+  SELECT DISTINCT json_get_str(value, 'messageId') AS id,
+         json_get_str(value, 'server', 'receivedAt') AS at,
+         json_get_str(value, 'body', 'tenant') AS tenant,
+         json_get_str(value, 'body', 'operation') AS operation,
+         json_get_str(value, 'body', 'role') AS role,
+         json_get_str(value, 'body', 'denyReason') AS deny_reason,
+         json_get_str(value, 'body', 'actorRef') AS actor_ref
+  FROM default.events_raw
+  WHERE json_get_str(value, 'body', 'type') = 'wide'
+    AND json_get_str(value, 'body', 'tenant') = 'acme'
+    AND json_get_str(value, 'server', 'receivedAt') >= '2026-01-01T00:00:00.000Z'
+    AND json_get_str(value, 'server', 'receivedAt') < '2026-01-02T00:00:00.000Z'
+)
+SELECT tenant, operation, role, deny_reason,
+       count(*) AS refusals, count(DISTINCT actor_ref) AS people
+FROM wide
+WHERE deny_reason IS NOT NULL
+GROUP BY tenant, operation, role, deny_reason
+ORDER BY refusals DESC
+LIMIT 50;
+```
+
+### What is slow or failing
+
+`toolName` is an example of an app's own field.
+
+```sql
+WITH wide AS (
+  SELECT DISTINCT json_get_str(value, 'messageId') AS id,
+         json_get_str(value, 'server', 'receivedAt') AS at,
+         json_get_str(value, 'body', 'tenant') AS tenant,
+         json_get_str(value, 'body', 'toolName') AS tool_name,
+         json_get_str(value, 'body', 'outcome') AS outcome,
+         json_get_float(value, 'body', 'durationMs') AS duration_ms
+  FROM default.events_raw
+  WHERE json_get_str(value, 'body', 'type') = 'wide'
+    AND json_get_str(value, 'body', 'tenant') = 'acme'
+    AND json_get_str(value, 'server', 'receivedAt') >= '2026-01-01T00:00:00.000Z'
+    AND json_get_str(value, 'server', 'receivedAt') < '2026-01-02T00:00:00.000Z'
+)
+SELECT tenant, tool_name, count(*) AS calls,
+       sum(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END) AS errors,
+       approx_percentile_cont(duration_ms, 0.50) AS p50_ms,
+       approx_percentile_cont(duration_ms, 0.95) AS p95_ms
+FROM wide
+GROUP BY tenant, tool_name
+ORDER BY p95_ms DESC
+LIMIT 50;
+```
+
+### Everything one person did
+
+Get the refs with `refsOf(scope, "actor", accountId)`, one for each key version still held. Never put the account id in a query.
+
+```sql
+WITH wide AS (
+  SELECT DISTINCT json_get_str(value, 'messageId') AS id,
+         json_get_str(value, 'server', 'receivedAt') AS at,
+         json_get_str(value, 'body', 'tenant') AS tenant,
+         json_get_str(value, 'body', 'actorRef') AS actor_ref,
+         json_get_str(value, 'body', 'operation') AS operation,
+         json_get_str(value, 'body', 'decision') AS decision,
+         json_get_str(value, 'body', 'outcome') AS outcome,
+         json_get_str(value, 'body', 'errorTag') AS error_tag,
+         json_get_float(value, 'body', 'durationMs') AS duration_ms,
+         json_get_str(value, 'body', 'traceId') AS trace_id
+  FROM default.events_raw
+  WHERE json_get_str(value, 'body', 'type') = 'wide'
+    AND json_get_str(value, 'body', 'tenant') = 'acme'
+    AND json_get_str(value, 'server', 'receivedAt') >= '2026-01-01T00:00:00.000Z'
+    AND json_get_str(value, 'server', 'receivedAt') < '2026-01-02T00:00:00.000Z'
+)
+SELECT tenant, at, operation, decision, outcome, error_tag, duration_ms, trace_id
+FROM wide
+WHERE actor_ref IN ('r1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+ORDER BY at DESC
+LIMIT 100;
+```
+
+### Did the last release break something
+
+```sql
+WITH wide AS (
+  SELECT DISTINCT json_get_str(value, 'messageId') AS id,
+         json_get_str(value, 'server', 'receivedAt') AS at,
+         json_get_str(value, 'body', 'tenant') AS tenant,
+         json_get_str(value, 'body', 'release') AS release,
+         json_get_str(value, 'body', 'operation') AS operation,
+         json_get_str(value, 'body', 'outcome') AS outcome
+  FROM default.events_raw
+  WHERE json_get_str(value, 'body', 'type') = 'wide'
+    AND json_get_str(value, 'body', 'tenant') = 'acme'
+    AND json_get_str(value, 'server', 'receivedAt') >= '2026-01-01T00:00:00.000Z'
+    AND json_get_str(value, 'server', 'receivedAt') < '2026-01-02T00:00:00.000Z'
+)
+SELECT tenant, release, operation, count(*) AS calls,
+       1.0 * sum(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END) / count(*) AS error_rate
+FROM wide
+GROUP BY tenant, release, operation
+ORDER BY error_rate DESC
+LIMIT 50;
+```
+
+### How many events landed each hour
+
+Compare `landed` with the app's own count for the same hour. `at` is the time of the event, so a late row lands in the right hour.
+
+```sql
+SELECT json_get_str(value, 'body', 'tenant') AS tenant,
+       substr(json_get_str(value, 'server', 'receivedAt'), 1, 13) AS hour,
+       count(DISTINCT json_get_str(value, 'messageId')) AS landed,
+       count(*) - count(DISTINCT json_get_str(value, 'messageId')) AS repeats
+FROM default.events_raw
+WHERE json_get_str(value, 'body', 'type') = 'wide'
+  AND json_get_str(value, 'body', 'tenant') = 'acme'
+  AND json_get_str(value, 'server', 'receivedAt') >= '2026-01-01T00:00:00.000Z'
+  AND json_get_str(value, 'server', 'receivedAt') < '2026-01-02T00:00:00.000Z'
+GROUP BY json_get_str(value, 'body', 'tenant'),
+         substr(json_get_str(value, 'server', 'receivedAt'), 1, 13)
+ORDER BY hour
+LIMIT 200;
+```
