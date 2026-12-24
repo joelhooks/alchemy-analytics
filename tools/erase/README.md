@@ -75,7 +75,7 @@ One sweep isn't enough, because a refused write can leave new files at any time.
 
 ```sh
 # Once a day. Leave out --keep-days to keep rows for good.
-uv run --locked daily.py run --state last.json --keep-days 90 --delete
+uv run --locked daily.py run --state last.json --keep-days 90 --delete --retry
 
 # Every hour. Exits with 1 when someone should look. Needs only plain Python.
 python3 daily.py check --state last.json
@@ -83,6 +83,8 @@ python3 daily.py check --state last.json
 
 - **`run`** applies the age limit, sweeps, and checks that nothing unused is left. It also looks for snapshots that should have expired, which is how you find out that Cloudflare's clean-up has stopped or its settings changed. If your `maxSnapshotAge` isn't 7 days, pass `--snapshot-days`.
 - **One failed step doesn't skip the others.** It exits with 1, and records the kind of error but never its text, which could quote a row.
+- **`--retry`** tries again after a problem, up to twice, 10 minutes apart. Clean-up can remove a file while the sweep is reading it, and that shouldn't raise an alarm. A problem that lasts still does.
+- **An empty table is fine,** unless old files are sitting in its folder.
 - **`check`** complains when the last good run is over 26 hours old, when the last run had a problem, or when the job is only counting. While you're still trying it out, add `--count-ok`.
 - **Raise an alarm when either one exits with 1.** Run the check on its own schedule, so a job that never starts still gets noticed.
 - **If the machine dies, both go quiet.** Have something on another machine notice that.
