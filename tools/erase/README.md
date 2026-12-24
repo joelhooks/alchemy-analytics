@@ -35,6 +35,14 @@ It takes every row in the table that arrived before then, of any kind and any cu
 
 The old files still hold the rows until their snapshots expire. Turn on snapshot expiry, and don't tell anyone their data is gone until you've checked the files.
 
+**Set how many snapshots to keep to 1.** Cloudflare clears a snapshot only when it's older than your limit and it isn't one of the newest few. Set both yourself, because the defaults depend on how the catalog was set up. Cloudflare documents 30 days and the newest 5 for `wrangler`. One we made through Alchemy showed 7 days and the newest 100. On a quiet table, those can go back weeks and still hold the deleted rows. `Basin` leaves expiry alone, so declare the table with `icebergSink` and pass:
+
+```ts
+maintenance: {
+  snapshotExpiration: { maxSnapshotAge: "7d", minSnapshotsToKeep: 1, state: "enabled" },
+}
+```
+
 **Clean-up can stop without telling you.** Cloudflare runs it with a token the catalog stores. We expect it to stop if that token expires. Each table's `maintenance-configs` in Cloudflare's API has a `next_eligible_at`. It moves forward after a run, so check daily that it isn't stuck in the past.
 
 ### What we measured
@@ -54,7 +62,7 @@ On December 24, 2026 we ran this on a real Basin table: 10,058 made-up rows, 4,2
 - The search decoded every file in the bucket, and found every deleted row on its first run, so a 0 means something.
 - **Old table descriptions stay.** Iceberg's `metadata.json` files still held a test value we had put in a table property. They never held a row. Don't put anything private in a table property.
 
-**So expect the expiry age plus about an hour.** That was one table and one clean-up run, so check the files each time before you promise anything.
+**So expect the expiry age plus about an hour, for each delete.** A departing customer's wait counts from the second delete, a day after the first. With a 7-day expiry, tell them 10 days. That was one table and one clean-up run, so check the files each time before you promise anything.
 
 When a customer leaves:
 
