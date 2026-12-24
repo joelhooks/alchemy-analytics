@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 import * as Arbitrary from "effect/Arbitrary";
+import * as Cookies from "effect/http/Cookies";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
@@ -187,18 +188,18 @@ describe("request capture", () => {
       Effect.gen(function* issueCookie() {
         const response = yield* respond(generated);
         const event = yield* onlyEvent(yield* (yield* EventSinkMemory).events);
-        const issued = response.cookies.cookies[VISITOR_COOKIE];
+        const issued = Cookies.get(response.cookies, VISITOR_COOKIE);
 
         const shouldIssue =
           generated.scenario.mode === "persistent" &&
           generated.scenario.html &&
           !generated.scenario.withCookie;
 
-        expect(issued !== undefined).toBe(shouldIssue);
+        expect(Option.isSome(issued)).toBe(shouldIssue);
 
-        if (issued !== undefined) {
-          expect(issued.value).toBe(event.anonymousId);
-          expect(issued.options?.httpOnly).toBe(true);
+        if (Option.isSome(issued)) {
+          expect(issued.value.value).toBe(event.anonymousId);
+          expect(issued.value.options?.httpOnly).toBe(true);
         }
 
         if (generated.scenario.mode === "persistent" && generated.scenario.withCookie) {
