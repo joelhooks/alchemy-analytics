@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import os
 import sys
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
 
 GRACE_DAYS = 1
 MAX_AGE_HOURS = 26
+TRIES = 3
+WAIT_SECONDS = 600
 
 
 class Problem(RuntimeError):
@@ -58,7 +61,15 @@ def run(table: Table, now: dt.datetime, *, keep_days: int | None, snapshot_days:
             raise Problem(f"{found} snapshots are more than {snapshot_days + GRACE_DAYS} days old. Expiry has stopped, or its settings changed.")
         return 0
 
-    def swept() -> dict:
+    def swept() -> dict | str:
+        table.refresh()
+        if not table.metadata.snapshots:
+            # Nothing has been written yet, so there is nothing to check a listing against.
+            before = now - dt.timedelta(days=sweep.MIN_AGE_DAYS)
+            old = [one for one in sweep.stored(table) if one.path.endswith(sweep.KINDS) and one.modified < before]
+            if old:
+                raise Problem(f"the table is empty, but {len(old)} old files are in its folder")
+            return "the table is empty"
         found = sweep.sweep(table, now, sweep.MIN_AGE_DAYS, dry_run=not delete)
         if delete:
             left = len(sweep.unused(table, now, sweep.MIN_AGE_DAYS))
@@ -72,6 +83,17 @@ def run(table: Table, now: dt.datetime, *, keep_days: int | None, snapshot_days:
     step("unused files", swept)
     step("overdue snapshots", expired)
     return did
+
+
+def until_good(attempt: Callable[[], dict]) -> dict:
+    """Tries again after a wait. Expiry can remove a file while the sweep is reading it, and a fresh look is fine."""
+    for left in reversed(range(TRIES)):
+        did = attempt()
+        if not did["problems"] or not left:
+            return did
+        print(json.dumps({"trying again in seconds": WAIT_SECONDS, **did}), flush=True)
+        time.sleep(WAIT_SECONDS)
+    raise AssertionError("unreachable")
 
 
 def remember(path: str, now: dt.datetime, did: dict) -> None:
@@ -120,6 +142,7 @@ def main() -> None:
     doing.add_argument("--keep-days", type=int, help="delete rows that arrived longer ago than this; at least 7. Left out, rows are kept.")
     doing.add_argument("--snapshot-days", type=int, default=7, help="the catalog's maxSnapshotAge, in days")
     doing.add_argument("--delete", action="store_true", help="really delete. Without it, everything is only counted.")
+    doing.add_argument("--retry", action="store_true", help=f"after a problem, try again up to {TRIES - 1} times, {WAIT_SECONDS // 60} minutes apart")
     looking = commands.add_parser("check", help="exit with 1 when the job has stopped or failed")
     looking.add_argument("--state", required=True)
     looking.add_argument("--max-age-hours", type=int, default=MAX_AGE_HOURS)
@@ -134,14 +157,20 @@ def main() -> None:
 
     if options.keep_days is not None and options.keep_days < 7:
         parser.error("--keep-days is at least 7")
-    try:
-        from pyiceberg.catalog.rest import RestCatalog
 
-        catalog = RestCatalog("basin", uri=os.environ["BASIN_CATALOG_URI"], warehouse=os.environ["BASIN_WAREHOUSE"], token=os.environ["BASIN_CATALOG_TOKEN"])
-        did = run(catalog.load_table(options.table), now, keep_days=options.keep_days, snapshot_days=options.snapshot_days, delete=options.delete)
-    except Exception as error:
-        did = {"deletes": options.delete, "problems": [f"couldn't open the table: {type(error).__name__}"]}
-    remember(options.state, now, did)
+    def attempt() -> dict:
+        now = dt.datetime.now(dt.timezone.utc)
+        try:
+            from pyiceberg.catalog.rest import RestCatalog
+
+            catalog = RestCatalog("basin", uri=os.environ["BASIN_CATALOG_URI"], warehouse=os.environ["BASIN_WAREHOUSE"], token=os.environ["BASIN_CATALOG_TOKEN"])
+            return run(catalog.load_table(options.table), now, keep_days=options.keep_days, snapshot_days=options.snapshot_days, delete=options.delete)
+        except Exception as error:
+            return {"deletes": options.delete, "problems": [f"couldn't open the table: {type(error).__name__}"]}
+
+    # Recorded once, at the end, so a check that runs during the wait doesn't see a problem that may clear.
+    did = until_good(attempt) if options.retry else attempt()
+    remember(options.state, dt.datetime.now(dt.timezone.utc), did)
     print(json.dumps(did))
     sys.exit(1 if did["problems"] else 0)
 

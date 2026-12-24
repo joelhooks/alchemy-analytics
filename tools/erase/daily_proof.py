@@ -100,6 +100,42 @@ did = daily.run(table, REAL_NOW, keep_days=None, snapshot_days=7, delete=True)
 sweep.remove = plain
 assert did["problems"] == ["unused files: 1 unused files are still in storage after the sweep"], did
 
+# A table nobody has written to yet is fine. Old files in its folder are not.
+table = catalog.create_table("default.unwritten", SCHEMA)
+did = daily.run(table, REAL_NOW, keep_days=90, snapshot_days=7, delete=True)
+assert did["problems"] == [] and did["unused files"] == "the table is empty", did
+stray = pathlib.Path(table.location().removeprefix("file://")) / "data" / "stray.parquet"
+stray.parent.mkdir(parents=True, exist_ok=True)
+stray.write_bytes(b"left by a refused write")
+assert daily.run(table, REAL_NOW, keep_days=None, snapshot_days=7, delete=True)["problems"] == []
+os.utime(stray, ((REAL_NOW - dt.timedelta(days=30)).timestamp(),) * 2)
+did = daily.run(table, REAL_NOW, keep_days=None, snapshot_days=7, delete=True)
+assert did["problems"] == ["unused files: the table is empty, but 1 old files are in its folder"] and stray.exists(), did
+
+# Expiry takes an index file mid-read. The next try gets a fresh look. A problem that lasts is still reported.
+table, stray = fresh(REAL_NOW, 1)
+plain, vanished, waits = sweep.used, [1], []
+
+
+def reads(one):
+    if vanished:
+        vanished.pop()
+        raise FileNotFoundError(SECRET)
+    return plain(one)
+
+
+daily.time.sleep = waits.append
+sweep.used = reads
+with contextlib.redirect_stdout(io.StringIO()) as said:
+    did = daily.until_good(lambda: daily.run(table, REAL_NOW, keep_days=None, snapshot_days=7, delete=True))
+assert did["problems"] == [] and waits == [daily.WAIT_SECONDS] and not stray.exists(), (did, waits)
+assert "FileNotFoundError" in said.getvalue() and SECRET not in said.getvalue()
+sweep.used, vanished[:], waits[:] = reads, [1] * 9, []
+with contextlib.redirect_stdout(io.StringIO()):
+    did = daily.until_good(lambda: daily.run(table, REAL_NOW, keep_days=None, snapshot_days=7, delete=True))
+sweep.used = plain
+assert did["problems"] == ["unused files: FileNotFoundError"] and len(waits) == daily.TRIES - 1, (did, waits)
+
 # The check: every way the job can go quiet or wrong.
 state = str(ROOT / "last.json")
 good, bad = {"deletes": True, "problems": []}, {"deletes": True, "problems": ["x"]}
@@ -130,7 +166,15 @@ opened = command("run", "--state", state, "--delete")
 assert opened.returncode == 1 and "couldn't open the table" in opened.stdout, opened
 assert SECRET not in opened.stdout + opened.stderr + pathlib.Path(state).read_text(), "it logged the token"
 assert command("check", "--state", state, flags=("-I", "-S")).returncode == 1
+# While it waits to try again, the last good run stands.
 daily.remember(state, dt.datetime.now(dt.timezone.utc), good)
+waiting = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "daily.py"), "run", "--state", state, "--delete", "--retry"], env=clean, stdout=subprocess.PIPE, text=True)
+said = waiting.stdout.readline()
+assert "trying again in seconds" in said and SECRET not in said, said
+during = command("check", "--state", state)
+waiting.kill()
+waiting.wait()
+assert (during.returncode, during.stdout) == (0, "ok\n"), "a check during the wait raised an alarm"
 passed = command("check", "--state", state, flags=("-I", "-S"))
 assert (passed.returncode, passed.stdout) == (0, "ok\n"), passed
 assert command("run", "--state", state, "--keep-days", "6").returncode == 2
