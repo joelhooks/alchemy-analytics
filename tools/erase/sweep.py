@@ -47,8 +47,8 @@ def stored(table: Table) -> list[Stored]:
     return [Stored(one.path, one.size, one.mtime) for one in found if one.type == FileType.File]
 
 
-def used(table: Table) -> tuple[set[str], set[str]]:
-    """What the kept snapshots use: every file, and the data files of the newest one.
+def used(table: Table) -> dict[int, set[str]]:
+    """Every file each kept snapshot uses: its list, its index files and its data files.
 
     Any file that can't be read stops the run. Guessing here would delete live data.
     """
@@ -58,22 +58,30 @@ def used(table: Table) -> tuple[set[str], set[str]]:
         manifests = {manifest.manifest_path: manifest for group in lists for manifest in group}
         entries = pool.map(lambda one: one.fetch_manifest_entry(table.io, discard_deleted=True), manifests.values())
         data = {path: {bare(entry.data_file.file_path) for entry in group} for path, group in zip(manifests, entries)}
-    newest = table.current_snapshot()
-    now = set().union(*(data[one.manifest_path] for one in newest.manifests(table.io))) if newest else set()
-    every = {bare(one.manifest_list) for one in snapshots} | {bare(path) for path in manifests}
-    return every.union(*data.values()), now
+    return {
+        one.snapshot_id: {bare(one.manifest_list)}.union(*({bare(m.manifest_path)} | data[m.manifest_path] for m in group))
+        for one, group in zip(snapshots, lists)
+    }
 
 
 def unused(table: Table, now: dt.datetime, days: int) -> list[Stored]:
     if days < MIN_AGE_DAYS:
         raise ValueError(f"a file must be at least {MIN_AGE_DAYS} days old, so a write in progress is safe")
-    # List first, then read the table. A file that gets used in between is then seen as used.
+    # List storage before reading what is used. A file that gets used in between is then seen as used.
+    table.refresh()
+    earlier = {one.snapshot_id for one in table.metadata.snapshots}
     files = stored(table)
     table.refresh()
-    every, newest = used(table)
-    missing = newest - {one.path for one in files}
-    if missing or not files:
-        raise Mismatch(f"{len(missing)} files the table uses weren't found in storage; nothing was deleted")
+    by_snapshot = used(table)
+    # A snapshot kept all along must have every file in the listing. If one is missing, storage spells
+    # paths differently from the table, and live files would look unused. One that landed since proves nothing.
+    steady = by_snapshot.keys() & earlier
+    if not steady:
+        raise Mismatch("no snapshot was there both before and after the listing, so nothing could be checked. Nothing was deleted. Run it again.")
+    missing = set().union(*(by_snapshot[one] for one in steady)) - {one.path for one in files}
+    if missing:
+        raise Mismatch(f"{len(missing)} files the table uses aren't in the storage listing. Nothing was deleted. Compare how the two spell their paths.")
+    every = set().union(*by_snapshot.values())
     before = now - dt.timedelta(days=days)
     return [one for one in files if one.path.endswith(KINDS) and one.modified < before and one.path not in every]
 

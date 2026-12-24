@@ -115,36 +115,70 @@ for seed in range(seeds):
     stats["of them, certainly left by refused writes"] += 0 if expired else len(gone) - 1
     stats["rows nobody could read"] += len(lost)
 
-# A write that lands between listing storage and reading the table must be seen as used.
-table = catalog.create_table("default.race", ARROW)
-table.append(pa.table({"value": [event("cat", 1)]}, schema=ARROW))
+# A write that lands mid-sweep, just before storage is listed or just after, must be seen as used and
+# must not stop the sweep.
 listed = sweep.stored
+LONG_AGO = NOW - dt.timedelta(days=30)
 
 
-def lands_late(one):
-    catalog.load_table("default.race").append(pa.table({"value": [event("cat", 2)]}, schema=ARROW))
-    files = listed(one)
-    long_ago = NOW - dt.timedelta(days=30)
-    return [dataclasses.replace(file, modified=long_ago) for file in files]
+def lands(name, *, first):
+    def stored(one):
+        write = lambda: catalog.load_table(name).append(pa.table({"value": [event("cat", 2)]}, schema=ARROW))
+        if first:
+            write()
+        files = [dataclasses.replace(file, modified=LONG_AGO) for file in listed(one)]
+        if not first:
+            write()
+        return files
+
+    return stored
 
 
-sweep.stored = lands_late
-found = sweep.sweep(table, NOW, DAYS, dry_run=False)
-sweep.stored = listed
-assert found["data files"] == found["index files"] == 0, "it took files of a write that had just landed"
-assert len(job.rows_of(table)) == 2
+for first in (True, False):
+    name = f"default.race_{first}".lower()
+    table = catalog.create_table(name, ARROW)
+    table.append(pa.table({"value": [event("cat", 1)]}, schema=ARROW))
+    sweep.stored = lands(name, first=first)
+    found = sweep.sweep(table, NOW, DAYS, dry_run=False)
+    sweep.stored = listed
+    assert found["data files"] == found["index files"] == 0, "it took files of a write that had just landed"
+    assert len(job.rows_of(table)) == 2
 
-# If storage and the table disagree on what a path looks like, every live file would seem unused.
-for wrong in (lambda one: [dataclasses.replace(file, path="/elsewhere" + file.path) for file in listed(one)], lambda one: []):
-    sweep.stored = wrong
+# If storage and the table spell one kind of path differently, those live files would seem unused.
+table = catalog.create_table("default.spelling", ARROW)
+table.append(pa.table({"value": [event("cat", 1)]}, schema=ARROW))
+table.overwrite(pa.table({"value": [event("cat", 2)]}, schema=ARROW))
+kept = history(table)
+newest = {sweep.bare(task.file.file_path) for task in table.scan().plan_files()}
+spelled = {
+    "every file": lambda path: True,
+    "manifest lists": lambda path: "/snap-" in path,
+    "manifests": lambda path: path.endswith(".avro") and "/snap-" not in path,
+    "newest data": lambda path: path in newest,
+    "older data": lambda path: path.endswith(".parquet") and path not in newest,
+}
+for kind, differs in spelled.items():
+    count = len(files_of(table))
+    assert any(differs(file.path) for file in listed(table)), f"no {kind} to test with"
+    sweep.stored = lambda one: [dataclasses.replace(file, path=file.path.replace("/spelling/", "/spelling//")) if differs(file.path) else file for file in listed(one)]
     try:
         sweep.sweep(table, NOW + dt.timedelta(days=30), DAYS, dry_run=False)
     except sweep.Mismatch:
-        continue
+        pass
+    else:
+        raise AssertionError(f"it trusted a listing that spells {kind} differently")
     finally:
         sweep.stored = listed
-    raise AssertionError("it trusted a listing that doesn't match the table")
-assert len(job.rows_of(table)) == 2
+    assert len(files_of(table)) == count and history(table) == kept, f"it deleted live files: {kind}"
+
+# With nothing to check the listing against, it must not delete.
+bare_table = catalog.create_table("default.no_snapshot", ARROW)
+try:
+    sweep.sweep(bare_table, NOW, DAYS, dry_run=False)
+except sweep.Mismatch:
+    pass
+else:
+    raise AssertionError("it ran on a table with no snapshot to check against")
 
 # An index file that can't be read must stop the sweep, not shrink what counts as used.
 broken = catalog.create_table("default.broken", ARROW)

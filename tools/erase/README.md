@@ -63,11 +63,11 @@ uv run --locked sweep.py --delete   # really delete. This can't be undone.
 ```
 
 - It takes a file only if no kept snapshot uses it and it's at least 3 days old, so a write in progress is safe.
-- It stops if it can't read an index file, or if a file the table uses isn't in the listing.
+- It stops if it can't read an index file, or if any file a kept snapshot uses isn't in the storage listing. Writes that land while it runs are fine.
 - It only touches `.parquet` and `.avro` files in the table's own folder.
 - The token has to be able to list and delete objects in the bucket.
 
-**We haven't run it on Cloudflare yet.** Count first, and compare the number with what you expect.
+**Counting works on Cloudflare.** On that same table it found exactly the 80 files another check had listed, plus 7 newer ones, in 59 seconds. **We haven't tried deleting there yet.** Count first, and compare the number with what you expect.
 
 ### What we measured
 
