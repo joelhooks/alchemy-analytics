@@ -66,7 +66,7 @@ const fetch = withEventCapture({
 | `${id}EventsSink`     | Iceberg sink: zstd Parquet, namespace `default`, table `events_raw` |
 | `${id}EventsPipeline` | `INSERT INTO <sink> SELECT * FROM <stream>`                         |
 
-The catalog, sink and pipeline are declared at deploy time only. They need `EVENTS_SINK_TOKEN`, an R2 admin read-and-write token, in the deploying process's environment. The token is never bound to the Worker. To declare only the bucket, stream and salt and send nothing, use `basinFoundation({ id })`.
+The catalog, sink and pipeline are declared at deploy time only. They need `EVENTS_SINK_TOKEN`, an R2 admin read-and-write token, in the deploying process's environment. The token is never bound to the Worker. **It can read and write every bucket in your Cloudflare account.** We tried one limited to a single bucket's files and catalog, and Cloudflare refused to make the sink: "the provided token is not authorized the provided bucket or account_id". So use it only when you deploy, and never put it in an app. Changing a catalog's compaction or expiry also needs "Workers R2 Data Catalog Write" for the whole account, on the token you deploy with. To declare only the bucket, stream and salt and send nothing, use `basinFoundation({ id })`.
 
 ### Identity modes
 
@@ -340,7 +340,7 @@ const speed = Effect.gen(function* () {
 
 **Never give a tenant id to a second customer.** The id is all that separates them. If one customer leaves and a new one gets the same id, the new one sees any row that was left behind, and both checks pass. Use random ids, and keep a list of retired ones. Deleting the old rows isn't enough by itself, since one can arrive late.
 
-The token reads every customer's rows. Keep it on the server, make it read-only, limit it to that bucket, and keep the ref keys where it can't reach them. This package can't stop an app that uses the token with its own SQL, so don't give the token to anything else.
+**Treat the token as able to read every Basin table in your Cloudflare account.** Cloudflare grants SQL reading for the whole account, not for one bucket. We haven't tested whether limiting its file access holds it back, so don't count on that. Make it read-only, keep it inside the one service that owns the data, never give it to a customer, and keep the ref keys where it can't reach them. This package can't stop an app that uses the token with its own SQL, so don't give the token to anything else.
 
 ## Queries
 

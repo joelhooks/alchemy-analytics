@@ -28,6 +28,8 @@ import erase as job
 ROOT = tempfile.mkdtemp(prefix="erase-proof-")
 SCHEMA = Schema(NestedField(1, "__ingest_ts", TimestampType(), required=True), NestedField(2, "value", StringType(), required=True))
 ARROW = pa.schema([pa.field("__ingest_ts", pa.timestamp("us"), nullable=False), pa.field("value", pa.string(), nullable=False)])
+SCHEMA_LOOSE = Schema(NestedField(1, "__ingest_ts", TimestampType(), required=True), NestedField(2, "value", StringType()))
+ARROW_LOOSE = pa.schema([pa.field("__ingest_ts", pa.timestamp("us"), nullable=False), pa.field("value", pa.string())])
 PEOPLE = {name: [f"r{v}_{digit * 32}" for v in (1, 2)] for name, digit in (("ann", "a"), ("bob", "b"))}
 TENANTS = ["acme", "acme2", "other"]
 
@@ -186,6 +188,43 @@ type(table).delete = plain
 table.refresh()
 assert job.rows_of(table) == [keep]
 
+# The age limit: exactly the rows that arrived before it, whoever they belong to.
+table = catalog.create_table("default.ages", SCHEMA, partition_spec=PartitionSpec(PartitionField(1, 1000, DayTransform(), "day")))
+today = dt.datetime(2026, 6, 1, 12)
+arrivals = [today - dt.timedelta(days=90, seconds=second) for second in (-86400, -1, 0, 1, 86400)] + [today, today - dt.timedelta(days=400)]
+values = [json.dumps({"messageId": f"age{n}", "body": {"type": "wide" if n % 2 else "request", "tenant": TENANTS[n % 3]}}) for n in range(len(arrivals))]
+for arrived, value in zip(arrivals, values):
+    table.append(pa.table({"__ingest_ts": [arrived], "value": [value]}, schema=ARROW))
+limit = job.Older(90)
+young = sorted(value for arrived, value in zip(arrivals, values) if arrived >= today - dt.timedelta(days=90))
+assert job.expire(table, limit, today, dry_run=True) == len(values) - len(young) == 3
+assert len(job.rows_of(table)) == len(values), "counting by age deleted something"
+assert job.expire(table, limit, today, dry_run=False) == 3
+assert job.rows_of(table) == young, "the age limit took or left the wrong rows"
+assert job.expire(table, limit, today, dry_run=False) == 0
+
+# The same from the command line, against the real clock.
+now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0)
+table.append(pa.table({"__ingest_ts": [now - dt.timedelta(days=100), now - dt.timedelta(days=80)], "value": [values[0], values[1]]}, schema=ARROW))
+before = len(job.rows_of(table))
+with contextlib.redirect_stdout(io.StringIO()) as said:
+    assert job.run(table, limit, delete=False) == 0
+assert json.loads(said.getvalue())["would delete"] >= 1 and len(job.rows_of(table)) == before, "a count by age deleted rows"
+
+# One junk row must not stop a delete, or be deleted by it.
+table = catalog.create_table("default.junk", SCHEMA_LOOSE)
+ann = PEOPLE["ann"][0]
+junk = [None, "", "not json", "[]", "7", '{"body": 7}', '{"body": {"type": "wide", "tenant": ["acme"]}}']
+junk += [json.dumps({"messageId": ["m"], "body": {"type": "wide", "tenant": "acme", "actorRef": odd}}) for odd in ([ann], {"a": ann}, None, 7, True)]
+good = json.dumps({"messageId": "0199a3b2-6f1e-7c3d-8a4b-000000000004", "body": {"type": "wide", "tenant": "acme", "actorRef": ann}})
+table.append(pa.table({"__ingest_ts": [dt.datetime(2026, 1, 1)] * (len(junk) + 1), "value": [*junk, good]}, schema=ARROW_LOOSE))
+target = job.Target("acme", frozenset({ann}), frozenset({"actorRef"}))
+assert job.explain(table, target)["matching"] == 1
+assert job.erase(table, target, dry_run=False) == 1
+assert job.explain(table, job.Messages(ids))["matching"] == 0
+left = table.scan(selected_fields=("value",)).to_arrow().column("value").to_pylist()
+assert sorted(left, key=repr) == sorted(junk, key=repr), "a junk row was lost"
+
 # What an operator can get wrong. Each of these once reported 0 rows, or a whole customer.
 table = catalog.create_table("default.mistakes", SCHEMA)
 ann, bob = PEOPLE["ann"][0], PEOPLE["bob"][0]
@@ -201,7 +240,7 @@ def asked(*arguments):
     said = io.StringIO()
     try:
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
-            code = job.run(table, job.target_from(options), delete=options.delete)
+            code = job.run(table, job.target_from(options), delete=options.delete, unused_ok=options.unused_ok)
     except ValueError as refusal:
         return "refused", str(refusal)
     return code, json.loads(said.getvalue())
@@ -221,6 +260,9 @@ for wrong in (
     ("--tenant", "acme", "--ref", ann),
     ("--tenant", "acme", "--whole-tenant", "--ref", ann, "--field", "actorRef"),
     ("--tenant", "", "--whole-tenant"),
+    ("--older-than-days", "0"),
+    ("--older-than-days", "-90"),
+    ("--older-than-days", "90", "--tenant", "acme", "--whole-tenant"),
     ("--message", "0199a3b2-6f1e-7c3d-8a4b-000000000001\n"),
     ("--message", "0199a3b2-6f1e-7c3d-8a4b-000000000001", "--tenant", "acme"),
 ):
@@ -229,6 +271,8 @@ code, said = asked("--tenant", "acme", "--ref", ann, "--field", "actorref", "--d
 assert code == 2 and said["fields"] == ["actorref"], "a misspelt field passed as nothing to delete"
 code, said = asked(*person, "--field", "ownerRef", "--delete")
 assert code == 2 and said["fields"] == ["ownerRef"], "a field the tenant never uses went unnoticed"
+code, said = asked(*person, "--field", "ownerRef", "--unused-ok")
+assert code == 0 and said["would delete"] == 5 and said["fields never seen"] == ["ownerRef"], said
 code, said = asked("--tenant", "acme", "--ref", bob, "--field", "actorRef")
 assert code == 0 and said["would delete"] == 0 and said["looked at"]["with actorRef"] == 5, said
 assert job.rows_of(table) == before, "a refused request changed the table"

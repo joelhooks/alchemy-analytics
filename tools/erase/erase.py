@@ -7,6 +7,7 @@ held one. The old files stay until their snapshots expire.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 
 import pyarrow as pa
 from pyiceberg.exceptions import CommitFailedException, TooManyRequestsError, ValidationException
-from pyiceberg.expressions import In
+from pyiceberg.expressions import In, LessThan
 from pyiceberg.table import Table
 
 REF = re.compile(r"r[1-9][0-9]{0,3}_[0-9a-f]{32}")
@@ -26,7 +27,27 @@ MESSAGE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 FIELD = re.compile(r"[a-z][A-Za-z0-9]{0,63}")
 ISOLATION = "write.delete.isolation-level"
 ATTEMPTS = 6
+MIN_AGE_DAYS = 7
 WAIT_SECONDS = 20
+
+
+@dataclass(frozen=True)
+class Older:
+    """Every row, of any kind and any tenant, that arrived more than this many days ago."""
+
+    days: int
+
+    def __post_init__(self) -> None:
+        if self.days < MIN_AGE_DAYS:
+            raise ValueError(f"an age limit is at least {MIN_AGE_DAYS} days")
+
+    def before(self, now: dt.datetime) -> dt.datetime:
+        return (now - dt.timedelta(days=self.days)).replace(microsecond=0)
+
+
+def one_of(value: object, wanted: frozenset[str]) -> bool:
+    """Whether a value from a row is one of these. A junk row can hold a list here, which is no match."""
+    return isinstance(value, str) and value in wanted
 
 
 @dataclass(frozen=True)
@@ -64,7 +85,7 @@ class Target:
         body = self.body_of(value)
         if body is None:
             return False
-        return self.whole_tenant or any(body.get(field) in self.refs for field in self.fields)
+        return self.whole_tenant or any(one_of(body.get(field), self.refs) for field in self.fields)
 
 
 @dataclass(frozen=True)
@@ -79,7 +100,7 @@ class Messages:
 
     def holds(self, value: str) -> bool:
         try:
-            return json.loads(value).get("messageId") in self.ids
+            return one_of(json.loads(value).get("messageId"), self.ids)
         except (AttributeError, ValueError):
             return False
 
@@ -100,6 +121,8 @@ def explain(table: Table, target: Target | Messages) -> dict:
     for batch in table.scan(selected_fields=("value",)).to_arrow_batch_reader():
         for value in batch.column("value").to_pylist():
             seen["read"] += 1
+            if value is None:
+                continue
             seen["matching"] += target.holds(value)
             body = target.body_of(value) if isinstance(target, Target) else None
             if body is not None:
@@ -126,6 +149,17 @@ def patiently(commit: Callable[[], None]) -> None:
             time.sleep(WAIT_SECONDS)
 
 
+def starting_over(table: Table, attempt: Callable[[], int]) -> int:
+    """Runs a delete, and again from a fresh look when compaction got in first and Iceberg refused it."""
+    for _ in range(ATTEMPTS):
+        table.refresh()
+        try:
+            return attempt()
+        except (CommitFailedException, ValidationException):
+            continue
+    raise RuntimeError("other writers kept getting in first; nothing is half-deleted, so run it again")
+
+
 def allow_other_writers(table: Table) -> None:
     """Lets a delete commit while new rows arrive. The default treats every new row as a clash."""
     if table.properties.get(ISOLATION) != "snapshot":
@@ -143,17 +177,14 @@ def erase(table: Table, target: Target | Messages, *, dry_run: bool) -> int:
     if dry_run:
         return len(matching(table, target))
     allow_other_writers(table)
-    for _ in range(ATTEMPTS):
-        table.refresh()
+
+    def attempt() -> int:
         values = matching(table, target)
-        if not values:
-            return 0
-        try:
+        if values:
             patiently(lambda: table.delete(In("value", values)))
-        except (CommitFailedException, ValidationException):
-            continue
         return len(values)
-    raise RuntimeError("other writers kept getting in first; nothing is half-deleted, so run it again")
+
+    return starting_over(table, attempt)
 
 
 def rows_of(table: Table) -> list[str]:
@@ -161,7 +192,28 @@ def rows_of(table: Table) -> list[str]:
     return sorted(arrow.column("value").to_pylist())
 
 
-def target_from(options: argparse.Namespace) -> Target | Messages:
+def expire(table: Table, limit: Older, now: dt.datetime, *, dry_run: bool) -> int:
+    """Deletes rows past the age limit. Arrival time is a column, so Iceberg finds them by itself."""
+    old = LessThan("__ingest_ts", limit.before(now).isoformat())
+    table.refresh()
+    if dry_run:
+        return table.scan(row_filter=old).count()
+    allow_other_writers(table)
+
+    def attempt() -> int:
+        count = table.scan(row_filter=old).count()
+        if count:
+            patiently(lambda: table.delete(old))
+        return count
+
+    return starting_over(table, attempt)
+
+
+def target_from(options: argparse.Namespace) -> Target | Messages | Older:
+    if options.older_than_days is not None:
+        if options.message or options.tenant or options.ref or options.field or options.whole_tenant:
+            raise ValueError("an age limit covers every row: give it alone")
+        return Older(options.older_than_days)
     if options.message:
         if options.tenant or options.ref or options.field or options.whole_tenant:
             raise ValueError("give message ids alone, or a tenant")
@@ -169,16 +221,21 @@ def target_from(options: argparse.Namespace) -> Target | Messages:
     return Target(options.tenant or "", frozenset(options.ref), frozenset(options.field), options.whole_tenant)
 
 
-def run(table: Table, target: Target | Messages, *, delete: bool) -> int:
+def run(table: Table, target: Target | Messages | Older, *, delete: bool, unused_ok: bool = False) -> int:
     """Prints what was looked at and what went. Returns the exit code."""
+    if isinstance(target, Older):
+        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        found = expire(table, target, now, dry_run=not delete)
+        print(json.dumps({"deleted" if delete else "would delete": found, "arrived before": target.before(now).isoformat()}))
+        return 0
     seen = explain(table, target)
     missing = never_seen(target, seen)
-    if missing:
+    if missing and not unused_ok:
         print(json.dumps({"error": "no row of this tenant has these fields", "fields": missing, "looked at": seen}))
-        print("Nothing was deleted. Check the names. If this person's rows were the only ones, they are already gone.", file=sys.stderr)
+        print("Nothing was deleted. Check the names. If they are right, this tenant never used those fields, or the rows that did are gone: add --unused-ok.", file=sys.stderr)
         return 2
     found = erase(table, target, dry_run=not delete)
-    print(json.dumps({"deleted" if delete else "would delete": found, "looked at": seen}))
+    print(json.dumps({"deleted" if delete else "would delete": found, "looked at": seen, "fields never seen": missing}))
     return 0
 
 
@@ -189,6 +246,8 @@ def arguments() -> argparse.ArgumentParser:
     parser.add_argument("--whole-tenant", action="store_true", help="every wide event the tenant has")
     parser.add_argument("--ref", action="append", default=[], help="one of the person's refs; repeat for each")
     parser.add_argument("--field", action="append", default=[], help="a person field to look in; repeat for each")
+    parser.add_argument("--unused-ok", action="store_true", help="carry on when no row of the tenant has one of the fields")
+    parser.add_argument("--older-than-days", type=int, help="every row of any kind that arrived longer ago; at least 7")
     parser.add_argument("--message", action="append", default=[], help="a message id, for a row of any kind")
     parser.add_argument("--delete", action="store_true", help="really delete")
     return parser
@@ -210,7 +269,7 @@ def main() -> None:
         warehouse=os.environ["BASIN_WAREHOUSE"],
         token=os.environ["BASIN_CATALOG_TOKEN"],
     )
-    sys.exit(run(catalog.load_table(options.table), target, delete=options.delete))
+    sys.exit(run(catalog.load_table(options.table), target, delete=options.delete, unused_ok=options.unused_ok))
 
 
 if __name__ == "__main__":
