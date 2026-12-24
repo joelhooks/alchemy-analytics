@@ -29,6 +29,7 @@ Until a release is on npm, install from GitHub: `pnpm add github:joelhooks/alche
 | `alchemy-analytics/memory`         | `memoryEventsLayer`, `EventSinkMemory` for tests                                                                                                                                                               |
 | `alchemy-analytics/wide`           | `wideEvent`, `wideLayer`, the field kinds, `refOf`, `refsOf`, `wideSender`                                                                                                                                     |
 | `alchemy-analytics/wide-collector` | `withWideCollector`, `CheckUnavailable`                                                                                                                                                                        |
+| `alchemy-analytics/wide-reader`    | `wideReader`, `WideReader`, `ReadScope`                                                                                                                                                                        |
 
 ## Worker: one layer, one line
 
@@ -305,6 +306,38 @@ const fetch = withWideCollector({
 When an event isn't written, the app logs why, such as `NotAccepted 401` for a wrong secret, `NotAccepted 503` for an outage or `NotAccepted 0` for no answer.
 
 The general ingest route refuses wide events, because it takes any body. Give the two routes different secrets.
+
+### Reading them back
+
+When several customers share a table, one missing filter shows somebody else's rows. `WideReader` is the only way this package reads wide events, and nothing in it takes SQL.
+
+```ts
+import { ReadScope, WideReader, wideReader } from "alchemy-analytics/wide-reader";
+
+const speed = Effect.gen(function* () {
+  const reader = yield* WideReader;
+  // From the credential you have just checked, never from a parameter.
+  const scope = yield* ReadScope.forTenant(session.tenant);
+
+  return yield* reader.read(scope, "speed", { from, to });
+}).pipe(Effect.provide(wideReader({ accountId, bucket, token })));
+```
+
+| Report     | What it answers                                                                       |
+| ---------- | ------------------------------------------------------------------------------------- |
+| `refusals` | Who was refused, by operation, role and reason                                        |
+| `speed`    | Calls, errors and typical and slow times, by operation                                |
+| `releases` | Errors by release                                                                     |
+| `landed`   | Rows and repeats each hour, to compare with the collector's count                     |
+| `person`   | What one person did. Give it their refs from `refsOf` and the event's `personFields`. |
+
+- **Two checks.** The query filters by tenant before it removes repeats. Then every row that comes back is checked again. One row of another tenant stops the whole read, logs an error and runs `onCrossing`, which is where your alarm goes.
+- **A scope can't be faked.** Only `ReadScope.forTenant` and `ReadScope.forOperator` make one. An empty or odd tenant is refused; it never means everyone.
+- **`forOperator` sees every customer.** Make it only for an operator's own credential. Only operators are told what a read cost, since that hints at how busy everyone is.
+- **An answer holds 200 rows** and covers at most 31 days. `truncated` says there was more.
+- **Failures are plain.** `ReadFailed` says `unavailable`, `malformed` or `another-tenant`, and nothing about whose row it was.
+
+The token reads every customer's rows. Keep it on the server, make it read-only, limit it to that bucket, and keep the ref keys where it can't reach them. This package can't stop an app that uses the token with its own SQL, so don't give the token to anything else.
 
 ## Queries
 
