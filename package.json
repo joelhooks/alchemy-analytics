@@ -44,6 +44,10 @@
     "./wide-collector": {
       "types": "./dist/wide-collector.d.ts",
       "import": "./dist/wide-collector.js"
+    },
+    "./wide-reader": {
+      "types": "./dist/wide-reader.d.ts",
+      "import": "./dist/wide-reader.js"
     }
   },
   "scripts": {

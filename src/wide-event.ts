@@ -76,7 +76,7 @@ const CurrentWriter = Context.Reference<Option.Option<Writer>>("alchemy-analytic
   defaultValue: () => Option.none(),
 });
 
-const ORIGIN_LABEL = /^[a-z0-9][a-z0-9._-]{0,62}$/u;
+export const ORIGIN_LABEL = /^[a-z0-9][a-z0-9._-]{0,62}$/u;
 
 const RELEASE =
   /^(?:[0-9a-f]{7,40}|v?\d{1,5}\.\d{1,5}\.\d{1,5}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/u;
