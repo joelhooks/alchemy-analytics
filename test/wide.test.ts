@@ -173,6 +173,11 @@ const FACT_NAMES = [
   "someone@example.com",
 ] as const;
 
+/** Numbers that are easy to pass by mistake: microseconds, a phone number, the edges of a date. */
+const OddNumber = Schema.Literals([
+  1_798_000_000_000_000, 14_155_550_123, -1, 0.5, 8_640_000_000_000_000, 4_102_444_800_000,
+]);
+
 const junk = Arbitrary.all({
   ending: Arbitrary.schema(Schema.Literals(["succeeds", "fails", "dies", "failsPlain"])),
   names: Arbitrary.array(Arbitrary.schema(Schema.Literals(FACT_NAMES)), { maxLength: 22 }),
@@ -239,6 +244,39 @@ describe("a wide event keeps private values out", () => {
       }),
   );
 
+  it.effect.prop(
+    "a value that doesn't fit costs that value, never the event",
+    {
+      name: Arbitrary.schema(Schema.Literals(FACT_NAMES)),
+      value: Arbitrary.schema(
+        Schema.Union([Schema.Finite, Schema.String, Schema.Boolean, Schema.Null, OddNumber]),
+      ),
+    },
+    ({ name, value }) =>
+      Effect.gen(function* oddValues() {
+        const run = recording();
+        yield* run.run(
+          tools.observe("tools/call", tools.note(Object.fromEntries([[name, value]]))),
+        );
+
+        expect(run.events).toHaveLength(1);
+        yield* strictBody(run.bodies()[0]);
+      }),
+  );
+
+  it.effect("a phone number fits no number a row keeps", () =>
+    Effect.gen(function* phoneNumbers() {
+      const run = recording();
+      const phone = 14_155_550_123;
+      yield* run.run(
+        tools.observe("tools/call", tools.note({ rows: phone, settledAt: phone, waitMs: phone })),
+      );
+
+      expect(run.bodies()[0]).toHaveProperty("dropped", 3);
+      expect(run.everything()).not.toContain("14155550123");
+    }),
+  );
+
   it.effect("the envelope carries nothing about a visitor", () =>
     Effect.gen(function* envelope() {
       const run = recording();
@@ -281,6 +319,10 @@ describe("a wide event keeps private values out", () => {
         const isProven = verified === true;
 
         expect(body).toHaveProperty("threadRef", yield* refOf(scope, "thread", "thread-1"));
+
+        const onSpan = [...(run.spans[0]?.attributes.keys() ?? [])];
+        expect(onSpan).toContain("wide.threadRef");
+        expect(onSpan.filter((name) => /actorRef|ownerRef/u.test(name))).toStrictEqual([]);
         expect(at(body, "actorRef") !== undefined).toBe(isProven);
         expect(at(body, "ownerRef") !== undefined).toBe(isProven);
         expect(at(body, "clientRef") !== undefined).toBe(isProven);
@@ -326,6 +368,15 @@ describe("a wide event keeps private values out", () => {
   });
 
   it("an app cannot give one of the contract's names a new meaning", () => {
+    for (const name of ["durationMs", "errorTag", "name", "outcome", "upstreamStatus"]) {
+      expect(() =>
+        wideEvent({
+          name: "bad",
+          operations: ["x"],
+          steps: { fields: { [name]: flag }, names: ["y"] },
+        }),
+      ).toThrow(`redefines the step field ${name}`);
+    }
     for (const name of ["actorRef", "outcome", "tenant", "steps"]) {
       expect(() =>
         wideEvent({ fields: { [name]: count }, name: "bad", operations: ["x"] }),
@@ -424,6 +475,91 @@ describe("one unit of work writes one event", () => {
     }),
   );
 
+  it.effect("a refusal may fail and stay a refusal, but a crash after one is a crash", () =>
+    Effect.gen(function* refusedThen() {
+      const run = recording();
+      const refuse = tools.note({ decision: "deny", errorTag: "UpstreamDown" });
+
+      yield* run
+        .run(tools.observe("tools/call", refuse.pipe(Effect.andThen(Effect.fail("refused")))))
+        .pipe(Effect.exit);
+      yield* run
+        .run(tools.observe("tools/call", refuse.pipe(Effect.andThen(Effect.die("boom")))))
+        .pipe(Effect.exit);
+
+      expect(run.bodies()[0]).toMatchObject({ decision: "deny", outcome: "denied" });
+      expect(run.bodies()[1]).toMatchObject({
+        decision: "deny",
+        errorTag: "Crashed",
+        outcome: "error",
+      });
+    }),
+  );
+
+  it.effect("facts and steps reach their own event from inside another one", () =>
+    Effect.gen(function* nested() {
+      const run = recording();
+      const check = wideEvent({ name: "test.check", operations: ["check"] });
+
+      yield* run.run(
+        tools.observe(
+          "tools/call",
+          check.observe(
+            "check",
+            Effect.gen(function* inside() {
+              yield* tools.note({ rows: 7 });
+              yield* tools.step("orders", Effect.void);
+              yield* check.note({ decision: "allow" });
+            }),
+          ),
+        ),
+      );
+
+      expect(run.bodies()).toHaveLength(2);
+      expect(run.bodies()[0]).toMatchObject({ decision: "allow", event: "test.check" });
+      expect(run.bodies()[1]).toMatchObject({
+        event: "test.tool",
+        rows: 7,
+        steps: [{ name: "orders" }],
+      });
+      expect(at(run.bodies()[1], "decision")).toBeUndefined();
+    }),
+  );
+
+  it.effect("sent in the background, the answer comes first and the row still lands", () =>
+    Effect.gen(function* background() {
+      const release = yield* Deferred.make<boolean>();
+      const sends: Fiber.Fiber<void>[] = [];
+      const landed: RawEvent[] = [];
+
+      const run = recording(
+        {
+          // What `waitUntil` does: it keeps the send going after the request is over.
+          runInBackground: (send) =>
+            Effect.forkDetach(send).pipe(
+              Effect.flatMap((fiber) => Effect.sync(() => sends.push(fiber))),
+              Effect.asVoid,
+            ),
+        },
+        (sent) =>
+          Deferred.await(release).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                landed.push(...sent);
+              }),
+            ),
+          ),
+      );
+
+      expect(yield* run.run(tools.observe("tools/call", Effect.succeed("answer")))).toBe("answer");
+      expect(landed).toHaveLength(0);
+
+      yield* Deferred.succeed(release, true);
+      yield* Fiber.joinAll(sends);
+      expect(landed).toHaveLength(1);
+    }),
+  );
+
   it.effect("steps keep the order they finished in, and an inner failure under a good answer", () =>
     Effect.gen(function* steps() {
       const run = recording();
@@ -496,14 +632,17 @@ const Trouble = Schema.Literals([
   "sinkFails",
   "sinkDies",
   "sinkHangs",
+  "sinkWontStop",
   "backgroundDies",
   "backgroundHangs",
+  "backgroundWontStop",
 ]);
 
 const sinks: Partial<Record<typeof Trouble.Type, EventSink["Service"]["send"]>> = {
   sinkDies: () => Effect.die("someone@example.com"),
   sinkFails: () => Effect.fail(new EventSinkError({ cause: "someone@example.com" })),
   sinkHangs: () => Effect.never,
+  sinkWontStop: () => Effect.uninterruptible(Effect.sleep("2 seconds")),
 };
 
 describe("a wide event never gets in the way", () => {
@@ -524,6 +663,9 @@ describe("a wide event never gets in the way", () => {
               ? { runInBackground: () => Effect.die("someone@example.com") }
               : {}),
             ...(trouble === "backgroundHangs" ? { runInBackground: () => Effect.never } : {}),
+            ...(trouble === "backgroundWontStop"
+              ? { runInBackground: () => Effect.uninterruptible(Effect.sleep("2 seconds")) }
+              : {}),
           },
           sinks[trouble],
         );
@@ -543,7 +685,7 @@ describe("a wide event never gets in the way", () => {
         );
         expect(run.everything()).not.toContain("someone@example.com");
       }),
-    { arbitrary: { runs: 40 } },
+    { arbitrary: { runs: 60 } },
   );
 
   it.effect("with no layer the work just runs", () =>

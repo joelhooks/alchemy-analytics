@@ -5,6 +5,7 @@ import {
   DateTime,
   Effect,
   Exit,
+  Fiber,
   Layer,
   Option,
   Predicate,
@@ -111,7 +112,10 @@ type Fields = Readonly<Record<string, Field>>;
 /** An event with no fields of its own. */
 type NoFields = Readonly<Record<string, never>>;
 
-type FactsOf<F> = { readonly [Name in keyof F]?: InputOf<F[Name]> | undefined };
+/** What an app may state. An event that declares no fields adds none, and forbids none. */
+type FactsOf<F> = string extends keyof F
+  ? unknown
+  : { readonly [Name in keyof F]?: InputOf<F[Name]> | undefined };
 
 export interface WideEventOptions<F, S> {
   readonly denyReasons?: readonly string[];
@@ -126,6 +130,15 @@ export interface WideEventOptions<F, S> {
   readonly steps?: { readonly fields?: S; readonly names: readonly string[] };
   readonly upstreamStatuses?: readonly string[];
 }
+
+/** What every step has, whatever fields an app adds. */
+const STEP_NAMES: ReadonlySet<string> = new Set([
+  "durationMs",
+  "errorTag",
+  "name",
+  "outcome",
+  "upstreamStatus",
+]);
 
 const CRASHED = "Crashed";
 const INTERRUPTED = "Interrupted";
@@ -187,8 +200,9 @@ interface Current {
   readonly steps: Ref.Ref<readonly Facts[]>;
 }
 
-const CurrentEvent = Context.Reference<Option.Option<Current>>("alchemy-analytics/wide/Event", {
-  defaultValue: () => Option.none(),
+/** Every event around this work, outermost first. */
+const CurrentEvents = Context.Reference<readonly Current[]>("alchemy-analytics/wide/Events", {
+  defaultValue: () => [],
 });
 
 const known = (facts: Facts): Facts =>
@@ -198,6 +212,10 @@ const known = (facts: Facts): Facts =>
 const tagOf = (exit: Exit.Exit<unknown, unknown>) => {
   if (Exit.isSuccess(exit)) {
     return Option.none<string>();
+  }
+
+  if (Cause.hasDies(exit.cause)) {
+    return Option.some(CRASHED);
   }
 
   const failure = Cause.findErrorOption(exit.cause);
@@ -210,10 +228,15 @@ const tagOf = (exit: Exit.Exit<unknown, unknown>) => {
     );
   }
 
-  return Option.some(Cause.hasInterruptsOnly(exit.cause) ? INTERRUPTED : CRASHED);
+  return Option.some(INTERRUPTED);
 };
 
+/** A refusal can fail with its own error and stay a refusal. A crash after one is a crash. */
 const outcomeOf = (facts: Facts): Outcome => {
+  if (facts.errorTag === CRASHED) {
+    return "error";
+  }
+
   if (facts.decision === "deny") {
     return "denied";
   }
@@ -269,15 +292,29 @@ const decodeRawEvent = Schema.decodeUnknownEffect(RawEventSchema);
 
 const WHAT_WENT_WRONG = "A wide event was not written";
 
-/** Gives up at the deadline and never fails. The cause can hold the row, so it is not logged. */
+/**
+ * Lets go at the deadline and never fails. The work runs in a fiber of its own, because a sink that
+ * can't be interrupted would otherwise hold the caller until it finished. The cause can hold the
+ * row, so it is not logged.
+ */
 const bounded = <E>(writer: Writer, work: Effect.Effect<void, E>) =>
-  work.pipe(
-    Effect.interruptible,
-    Effect.timeoutOrElse({
-      duration: writer.deadline,
-      orElse: () => Effect.logWarning(`${WHAT_WENT_WRONG}: it took too long`),
-    }),
-    Effect.catchCause(() => Effect.logWarning(`${WHAT_WENT_WRONG}: the sink or the row failed`)),
+  Effect.gen(function* letGo() {
+    const fiber = yield* Effect.forkDetach(Effect.interruptible(work));
+
+    const settled = yield* Fiber.await(fiber).pipe(
+      Effect.interruptible,
+      Effect.timeoutOption(writer.deadline),
+    );
+
+    if (Option.isNone(settled)) {
+      yield* Effect.forkDetach(Fiber.interrupt(fiber));
+      yield* Effect.logWarning(`${WHAT_WENT_WRONG}: it took too long`);
+    } else if (Exit.isFailure(settled.value)) {
+      yield* Effect.logWarning(`${WHAT_WENT_WRONG}: the sink or the row failed`);
+    }
+  }).pipe(
+    // A background runner that throws would otherwise reach the caller.
+    Effect.catchCause(() => Effect.logWarning(`${WHAT_WENT_WRONG}: it could not be started`)),
   );
 
 /**
@@ -299,6 +336,16 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
   if (taken !== undefined) {
     throw new TypeError(
       `Wide event ${options.name} redefines the field ${taken}. The contract already gives it a meaning. Fix: rename the field.`,
+    );
+  }
+
+  const takenInSteps = Object.keys(options.steps?.fields ?? {}).find((name) =>
+    STEP_NAMES.has(name),
+  );
+
+  if (takenInSteps !== undefined) {
+    throw new TypeError(
+      `Wide event ${options.name} redefines the step field ${takenInSteps}. The contract already gives it a meaning. Fix: rename the field.`,
     );
   }
 
@@ -339,8 +386,12 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
     ),
   });
 
-  /** The event around this work, when it is one of ours. */
-  const mine = CurrentEvent.pipe(Effect.map(Option.filter(({ event }) => event === options.name)));
+  /** The nearest event of this kind around this work, whatever other events are in between. */
+  const mine = CurrentEvents.pipe(
+    Effect.map((around) =>
+      Option.fromUndefinedOr(around.findLast(({ event }) => event === options.name)),
+    ),
+  );
 
   const addFacts = (facts: Facts, keep: "earlier" | "later") =>
     Effect.gen(function* add() {
@@ -364,7 +415,8 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
     const noted = yield* Ref.get(current.facts);
     const all: Facts = Option.match(tagOf(exit), {
       onNone: () => noted,
-      onSome: (errorTag) => ({ errorTag, ...noted }),
+      onSome: (errorTag) =>
+        errorTag === CRASHED ? { ...noted, errorTag } : { errorTag, ...noted },
     });
 
     // An unproven name is only a claim, so neither a person nor a client is recorded for it.
@@ -447,7 +499,8 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
           Effect.tap((row) =>
             Effect.sync(() => {
               for (const [name, value] of Object.entries(row)) {
-                if (name !== "steps") {
+                // An erase can't reach the trace store. The trace id already joins the two.
+                if (name !== "steps" && Option.isNone(personKindOf(name))) {
                   span.attribute(`wide.${name}`, value);
                 }
               }
@@ -483,6 +536,7 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
     observe: <A, E, R>(operation: string, work: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
       Effect.gen(function* observe() {
         const writer = yield* CurrentWriter;
+        const around = yield* CurrentEvents;
 
         const current: Current = {
           event: options.name,
@@ -494,7 +548,7 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
         const span = yield* Effect.makeSpan(options.name);
 
         return yield* work.pipe(
-          Effect.provideService(CurrentEvent, Option.some(current)),
+          Effect.provideService(CurrentEvents, [...around, current]),
           Effect.withParentSpan(span),
           Effect.onExit((exit) => finish(writer, operation, current, started, span, exit)),
         );
