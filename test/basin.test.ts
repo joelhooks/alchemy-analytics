@@ -8,7 +8,7 @@ import { Effect, Layer, Predicate, Redacted, Schema } from "effect";
 import * as Arbitrary from "effect/Arbitrary";
 import { afterAll, vi } from "vitest";
 
-import { Basin, basinStream, icebergSink } from "../src/basin.js";
+import { Spoor, basinFoundation, basinStream, icebergSink } from "../src/basin.js";
 
 const WIDE = "fake-sink-token";
 
@@ -75,9 +75,9 @@ it.effect.prop(
   { arbitrary: { runs: 30 } },
 );
 
-const catalogOf = (options: Parameters<typeof Basin>[0]) =>
+const catalogOf = (options: Parameters<typeof Spoor>[0]) =>
   Stack(
-    "BasinLayer",
+    "SpoorLayer",
     {
       providers: Layer.effect(Cloudflare.Providers, collection([])),
       state: inMemoryState(),
@@ -86,7 +86,7 @@ const catalogOf = (options: Parameters<typeof Basin>[0]) =>
       "Host",
       { main: import.meta.filename },
       Effect.gen(function* host() {
-        yield* Layer.build(Basin(options));
+        yield* Layer.build(Spoor(options));
 
         return {};
       }),
@@ -94,7 +94,7 @@ const catalogOf = (options: Parameters<typeof Basin>[0]) =>
   ).pipe(Effect.map((stack): unknown => stack.resources.appEventsCatalog?.Props));
 
 it.effect(
-  "Basin passes its clean-up settings and token to the catalog, and nothing by default",
+  "Spoor passes its clean-up settings and token to the catalog, and nothing by default",
   () =>
     Effect.gen(function* oneLayer() {
       const snapshotExpiration = {
@@ -124,4 +124,69 @@ it.effect(
       Effect.provideService(AlchemyContext, { adopt: false, dev: false, dotAlchemy: ".alchemy" }),
       Effect.scoped,
     ),
+);
+
+const retained = (types: Record<string, string>) =>
+  Object.fromEntries(Object.entries(types).map(([name, type]) => [name, `${type} retain`]));
+
+it.effect.prop(
+  "storage is named from the app's id alone, so an upgrade keeps the same bucket and table",
+  { id: Arbitrary.schema(Schema.String.check(Schema.isPattern(/^[A-Za-z][A-Za-z0-9]{0,20}$/u))) },
+  ({ id }) =>
+    Effect.gen(function* names() {
+      vi.unstubAllEnvs();
+      vi.stubEnv("EVENTS_SINK_TOKEN", WIDE);
+
+      const foundation = {
+        [`${id}EventsBucket`]: "Cloudflare.R2.Bucket",
+        [`${id}EventsStream`]: "Cloudflare.Pipelines.Stream",
+        [`${id}VisitorSalt`]: "Alchemy.Random",
+      };
+
+      const declared = (part: "everything" | "foundation") =>
+        Stack(
+          "Names",
+          {
+            providers: Layer.effect(Cloudflare.Providers, collection([])),
+            state: inMemoryState(),
+          },
+          Cloudflare.Worker(
+            "Host",
+            { main: import.meta.filename },
+            Effect.gen(function* host() {
+              yield* part === "everything" ? Layer.build(Spoor({ id })) : basinFoundation({ id });
+
+              return {};
+            }),
+          ),
+        );
+
+      const full = yield* declared("everything");
+      const first = yield* declared("foundation");
+
+      const kept = (stack: typeof full) =>
+        Object.fromEntries(
+          Object.values(stack.resources)
+            .filter(({ FQN }) => FQN !== "Host")
+            .map(({ FQN, RemovalPolicy, Type }) => [FQN, `${Type} ${RemovalPolicy}`]),
+        );
+
+      expect(kept(first)).toEqual(retained(foundation));
+      expect(kept(full)).toEqual(
+        retained({
+          ...foundation,
+          [`${id}EventsCatalog`]: "Cloudflare.R2.DataCatalog",
+          [`${id}EventsPipeline`]: "Cloudflare.Pipelines.Pipeline",
+          [`${id}EventsSink`]: "Cloudflare.Pipelines.Sink",
+        }),
+      );
+      expect(full.resources[`${id}EventsSink`]?.Props).toMatchObject({
+        config: { namespace: "default", tableName: "events_raw" },
+      });
+    }).pipe(
+      Effect.provideService(Stage, "test"),
+      Effect.provideService(AlchemyContext, { adopt: false, dev: false, dotAlchemy: ".alchemy" }),
+      Effect.scoped,
+    ),
+  { arbitrary: { runs: 20 } },
 );

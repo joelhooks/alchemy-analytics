@@ -7,7 +7,7 @@ import { VisitorSalt } from "./visitor-salt.js";
 export class EventSinkMemory extends Context.Service<
   EventSinkMemory,
   { readonly events: Effect.Effect<readonly RawEvent[]> }
->()("alchemy-analytics/EventSinkMemory") {}
+>()("@rat-stack/spoor/EventSinkMemory") {}
 
 export const memoryEventsLayer = (salt: string) =>
   Layer.unwrap(

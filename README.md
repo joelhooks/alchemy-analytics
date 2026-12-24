@@ -1,42 +1,60 @@
-# alchemy-analytics
+# Spoor
 
 Capture-first, privacy-first request analytics for [Effect](https://effect.website) apps, with infrastructure declared through [Alchemy](https://alchemy.run).
 
-A Cloudflare Worker gets one layer, `Basin({ id })`. It declares an R2 bucket, a Pipelines stream, an R2 Data Catalog, an Iceberg sink and the pipeline. Then it hands your app an `EventSink`. A Node process gets `NodeEventSink`, which posts batches to an ingest route on your own Worker.
+A Cloudflare Worker gets one layer, `Spoor({ id })`. It declares an R2 bucket, a Pipelines stream, an R2 Data Catalog, an Iceberg sink and the pipeline. Then it hands your app an `EventSink`. A Node process gets `NodeEventSink`, which posts batches to an ingest route on your own Worker.
 
 Capture never changes a response or a caller's result. A broken sink is logged and ignored.
+
+Spoor is the trail an animal leaves behind. This is the package that was called `alchemy-analytics`, and the repository still is. **Basin** here always means Cloudflare's service: Basin Pipelines, Catalog and SQL.
+
+<details>
+<summary>Moving from <code>alchemy-analytics</code></summary>
+
+1. In `package.json`, change the dependency's name to `@rat-stack/spoor` and point it at a new commit. The GitHub address stays the same. Update the `allowBuilds` line below to match. Change the name in your imports too; the paths after it are the same.
+2. Change `Basin({ id })` to `Spoor({ id })`. **Keep your `id`.** Your storage is named from it, so the same id keeps the same bucket and table.
+3. Read the deploy plan. It should replace and delete nothing. If it does, stop.
+
+`basinFoundation`, `basinStream` and `icebergSink` keep their names, because they declare Cloudflare Basin storage. The table, event format, refs and environment variables haven't changed.
+
+</details>
 
 ## Install
 
 ```sh
-pnpm add alchemy-analytics effect@4.2.0
+pnpm add github:joelhooks/alchemy-analytics#<commit> effect@4.2.0
 # Workers that declare infrastructure also need Alchemy:
 pnpm add alchemy@2.0.0-beta.87 @alchemy.run/cloudflare@2.0.0-beta.87
 ```
 
-Effect is a peer dependency, `~4.2.0`, so your app and this package share one runtime. Alchemy and `@alchemy.run/cloudflare` are optional peers. Only `alchemy-analytics/basin` imports them.
+Effect is a peer dependency, `~4.2.0`, so your app and this package share one runtime. Alchemy and `@alchemy.run/cloudflare` are optional peers. Only `@rat-stack/spoor/basin` imports them.
 
-Until a release is on npm, install from GitHub: `pnpm add github:joelhooks/alchemy-analytics`. The `prepare` script builds `dist`.
+**Spoor isn't on npm.** Install it from GitHub at a commit you've chosen, and import it as `@rat-stack/spoor`. The `prepare` script builds `dist`, and pnpm runs it only if your `pnpm-workspace.yaml` allows that exact commit. Change this line whenever you change the commit:
+
+```yaml
+allowBuilds:
+  "@rat-stack/spoor@https://codeload.github.com/joelhooks/alchemy-analytics/tar.gz/<commit>": true
+```
 
 ## Entry points
 
-| Import                             | What it gives you                                                                                                                                                                                              |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `alchemy-analytics`                | `withEventCapture`, `DEFAULT_CAPTURE_TIMEOUT`, `redactIdSegments`, `captureEvent`, `EventSink`, `EventSinkError`, `VisitorSalt`, `VISITOR_COOKIE`, the schemas, `rawEventSchema`, `toRawEvent`, `fromRawEvent` |
-| `alchemy-analytics/basin`          | `Basin`, `basinFoundation`, `basinStream`, `icebergSink`, `EVENTS_TABLE`                                                                                                                                       |
-| `alchemy-analytics/ingest`         | `withIngestRoute`, `ingestEvents`, `IngestBatchSchema`, the ingest limits                                                                                                                                      |
-| `alchemy-analytics/node`           | `NodeEventSink`, `nodeEventSink`, the buffer defaults                                                                                                                                                          |
-| `alchemy-analytics/memory`         | `memoryEventsLayer`, `EventSinkMemory` for tests                                                                                                                                                               |
-| `alchemy-analytics/wide`           | `wideEvent`, `wideLayer`, the field kinds, `refOf`, `refsOf`, `wideSender`                                                                                                                                     |
-| `alchemy-analytics/wide-collector` | `withWideCollector`, `CheckUnavailable`                                                                                                                                                                        |
-| `alchemy-analytics/wide-reader`    | `wideReader`, `WideReader`, `ReadScope`                                                                                                                                                                        |
-| `alchemy-analytics/wide-operator`  | `operatorScope`, for reads across every customer                                                                                                                                                               |
+| Import                            | What it gives you                                                                                                                                                                                              |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@rat-stack/spoor`                | `withEventCapture`, `DEFAULT_CAPTURE_TIMEOUT`, `redactIdSegments`, `captureEvent`, `EventSink`, `EventSinkError`, `VisitorSalt`, `VISITOR_COOKIE`, the schemas, `rawEventSchema`, `toRawEvent`, `fromRawEvent` |
+| `@rat-stack/spoor/basin`          | `Spoor`, `basinFoundation`, `basinStream`, `icebergSink`, `EVENTS_TABLE`                                                                                                                                       |
+| `@rat-stack/spoor/ingest`         | `withIngestRoute`, `ingestEvents`, `IngestBatchSchema`, the ingest limits                                                                                                                                      |
+| `@rat-stack/spoor/node`           | `NodeEventSink`, `nodeEventSink`, the buffer defaults                                                                                                                                                          |
+| `@rat-stack/spoor/memory`         | `memoryEventsLayer`, `EventSinkMemory` for tests                                                                                                                                                               |
+| `@rat-stack/spoor/wide`           | `wideEvent`, `wideLayer`, the field kinds, `refOf`, `refsOf`, `wideSender`                                                                                                                                     |
+| `@rat-stack/spoor/wide-collector` | `withWideCollector`, `CheckUnavailable`                                                                                                                                                                        |
+| `@rat-stack/spoor/wide-reader`    | `wideReader`, `WideReader`, `ReadScope`                                                                                                                                                                        |
+| `@rat-stack/spoor/wide-operator`  | `operatorScope`, for reads across every customer                                                                                                                                                               |
 
 ## Worker: one layer, one line
 
 ```ts
-import { withEventCapture } from "alchemy-analytics";
-import { Basin } from "alchemy-analytics/basin";
+import { withEventCapture } from "@rat-stack/spoor";
+import { Spoor } from "@rat-stack/spoor/basin";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { Effect, Layer } from "effect";
 
@@ -47,7 +65,7 @@ const inBackground = (effect: Effect.Effect<void>) =>
   });
 
 // Inside your Worker's Effect:
-const events = yield * Layer.build(Basin({ id: "app" }));
+const events = yield * Layer.build(Spoor({ id: "app" }));
 
 const fetch = withEventCapture({
   identityMode: "daily",
@@ -55,7 +73,7 @@ const fetch = withEventCapture({
 })(app).pipe(Effect.provideContext(events));
 ```
 
-`Basin({ id })` declares these resources. Each is retained on removal.
+`Spoor({ id })` declares these resources. Each is retained on removal.
 
 | Logical id            | Resource                                                            |
 | --------------------- | ------------------------------------------------------------------- |
@@ -68,9 +86,9 @@ const fetch = withEventCapture({
 
 The catalog, sink and pipeline are declared at deploy time only. They need `EVENTS_SINK_TOKEN`, an R2 admin read-and-write token, in the deploying process's environment. The token is never bound to the Worker. **It can read and write every bucket in your Cloudflare account.** We tried one limited to a single bucket's files and catalog, and Cloudflare refused to make the sink: "the provided token is not authorized the provided bucket or account_id". So use it only when you deploy, and never put it in an app.
 
-Cloudflare also keeps a token to run compaction and expiry with. Set `EVENTS_CATALOG_TOKEN` to one that can read and write only this bucket's files and catalog; our live test's clean-up ran on a token like that. Then a sink token that expires doesn't stop deleted rows from being cleared. Without it, the catalog gets the sink's token, as before. Each token reaches one bucket, so two Basins in one app need two: name them with `Basin({ id, catalogTokenVariable })`.
+Cloudflare also keeps a token to run compaction and expiry with. Set `EVENTS_CATALOG_TOKEN` to one that can read and write only this bucket's files and catalog; our live test's clean-up ran on a token like that. Then a sink token that expires doesn't stop deleted rows from being cleared. Without it, the catalog gets the sink's token, as before. Each token reaches one bucket, so two Spoors in one app need two: name them with `Spoor({ id, catalogTokenVariable })`.
 
-Rows you delete stay in old files until their snapshots expire, and `Basin` doesn't turn that on by itself. Pass `maintenance` to set it; [the delete tool's README](tools/erase/README.md#deleted-isnt-erased-yet) has the settings. Once a snapshot expires you can't restore it.
+Rows you delete stay in old files until their snapshots expire, and `Spoor` doesn't turn that on by itself. Pass `maintenance` to set it; [the delete tool's README](tools/erase/README.md#deleted-isnt-erased-yet) has the settings. Once a snapshot expires you can't restore it.
 
 Changing a catalog's compaction or expiry also needs "Workers R2 Data Catalog Write" for the whole account, on the token you deploy with. To declare only the bucket, stream and salt and send nothing, use `basinFoundation({ id })`. It needs neither token, so start there if your clean-up token has to name a bucket that doesn't exist yet.
 
@@ -99,7 +117,7 @@ A CLI or server outside a Worker sends events to an ingest route on the project'
 On the Worker, mount the route in front of capture:
 
 ```ts
-import { withIngestRoute } from "alchemy-analytics/ingest";
+import { withIngestRoute } from "@rat-stack/spoor/ingest";
 import { Config } from "effect";
 
 const secret = yield * Config.Redacted("ANALYTICS_INGEST_SECRET");
@@ -112,8 +130,8 @@ const fetch = withIngestRoute({ secret })(
 In the Node process:
 
 ```ts
-import { captureEvent } from "alchemy-analytics";
-import { NodeEventSink } from "alchemy-analytics/node";
+import { captureEvent } from "@rat-stack/spoor";
+import { NodeEventSink } from "@rat-stack/spoor/node";
 import { Effect, Redacted, Schema } from "effect";
 
 const track = captureEvent({
@@ -178,8 +196,8 @@ This package does not wire that path. It needs a Cloudflare token on every clien
 `RawEventSchema` is the wire format. Its `body` is any JSON. Give your project a typed body without forking:
 
 ```ts
-import { captureEvent, rawEventSchema, toRawEvent, fromRawEvent } from "alchemy-analytics";
-import type { RawEventOf } from "alchemy-analytics";
+import { captureEvent, rawEventSchema, toRawEvent, fromRawEvent } from "@rat-stack/spoor";
+import type { RawEventOf } from "@rat-stack/spoor";
 import { Schema } from "effect";
 
 const SignupBody = Schema.Struct({
@@ -204,7 +222,7 @@ The body schema's encoded form must be JSON. A property test round-trips a gener
 Request capture records visits. A wide event records work: a tool call, a permission check, a delivery. Each unit writes one row that says what ran, who asked, what was decided and how it ended.
 
 ```ts
-import { flag, label, wideEvent, wideLayer } from "alchemy-analytics/wide";
+import { flag, label, wideEvent, wideLayer } from "@rat-stack/spoor/wide";
 import { Effect, Redacted } from "effect";
 
 // Declare each event once, with every label it may use.
@@ -279,7 +297,7 @@ It tries 3 times when the collector is busy, broken or out of reach, with the sa
 
 ### Receiving them
 
-On your Worker, `withWideCollector` checks each event against its contract again and writes it to the `EventSink`, such as `Basin`.
+On your Worker, `withWideCollector` checks each event against its contract again and writes it to the `EventSink`, such as `Spoor`.
 
 ```ts
 const fetch = withWideCollector({
@@ -319,7 +337,7 @@ The general ingest route refuses wide events, because it takes any body. Give th
 When several customers share a table, one missing filter shows somebody else's rows. `WideReader` is the only way this package reads wide events, and nothing in it takes SQL.
 
 ```ts
-import { ReadScope, WideReader, wideReader } from "alchemy-analytics/wide-reader";
+import { ReadScope, WideReader, wideReader } from "@rat-stack/spoor/wide-reader";
 
 const speed = Effect.gen(function* () {
   const reader = yield* WideReader;
@@ -340,7 +358,7 @@ const speed = Effect.gen(function* () {
 
 - **Two checks.** The query filters by tenant before it removes repeats. Then every row that comes back is checked again. One row of another tenant stops the whole read, logs an error and runs `onCrossing`, which is where your alarm goes. The alarm gets 3 seconds.
 - **A scope can't be faked.** Only `ReadScope.forTenant` and `operatorScope` make one. An empty or odd tenant is refused; it never means everyone.
-- **`operatorScope` sees every customer.** It has its own import, `alchemy-analytics/wide-operator`, so a lint rule or a search can prove customer-facing code never uses it. Use it only behind an operator's own credential. Only operators are told what a read cost, since that hints at how busy everyone is.
+- **`operatorScope` sees every customer.** It has its own import, `@rat-stack/spoor/wide-operator`, so a lint rule or a search can prove customer-facing code never uses it. Use it only behind an operator's own credential. Only operators are told what a read cost, since that hints at how busy everyone is.
 - **An answer holds 200 rows** and covers at most 31 days. `truncated` says there was more.
 - **Failures are plain.** `ReadFailed` says `unavailable`, `malformed` or `another-tenant`, and nothing about whose row it was.
 
@@ -370,7 +388,7 @@ Dated, versioned and file-name segments pass through: `/blog/2026/10/21/post`, `
 Short numeric ids such as `/members/123` or `/api/v1/members/42` are not redacted. If those identify people in your app, pass your own rule. Redaction is a heuristic, so do the same for any route that carries other secrets. You can compose with the default:
 
 ```ts
-import { redactIdSegments, withEventCapture } from "alchemy-analytics";
+import { redactIdSegments, withEventCapture } from "@rat-stack/spoor";
 
 withEventCapture({
   identityMode: "daily",

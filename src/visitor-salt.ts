@@ -4,4 +4,4 @@ import type { Effect } from "effect";
 export class VisitorSalt extends Context.Service<
   VisitorSalt,
   { readonly salt: Effect.Effect<string> }
->()("alchemy-analytics/VisitorSalt") {}
+>()("@rat-stack/spoor/VisitorSalt") {}
