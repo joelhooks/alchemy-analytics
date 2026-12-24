@@ -20,14 +20,15 @@ Until a release is on npm, install from GitHub: `pnpm add github:joelhooks/alche
 
 ## Entry points
 
-| Import                     | What it gives you                                                                                                                                                                                              |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `alchemy-analytics`        | `withEventCapture`, `DEFAULT_CAPTURE_TIMEOUT`, `redactIdSegments`, `captureEvent`, `EventSink`, `EventSinkError`, `VisitorSalt`, `VISITOR_COOKIE`, the schemas, `rawEventSchema`, `toRawEvent`, `fromRawEvent` |
-| `alchemy-analytics/basin`  | `Basin`, `basinFoundation`, `basinStream`, `icebergSink`, `EVENTS_TABLE`                                                                                                                                       |
-| `alchemy-analytics/ingest` | `withIngestRoute`, `ingestEvents`, `IngestBatchSchema`, the ingest limits                                                                                                                                      |
-| `alchemy-analytics/node`   | `NodeEventSink`, `nodeEventSink`, the buffer defaults                                                                                                                                                          |
-| `alchemy-analytics/memory` | `memoryEventsLayer`, `EventSinkMemory` for tests                                                                                                                                                               |
-| `alchemy-analytics/wide`   | `wideEvent`, `wideLayer`, the field kinds, `refOf`, `refsOf`                                                                                                                                                   |
+| Import                             | What it gives you                                                                                                                                                                                              |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `alchemy-analytics`                | `withEventCapture`, `DEFAULT_CAPTURE_TIMEOUT`, `redactIdSegments`, `captureEvent`, `EventSink`, `EventSinkError`, `VisitorSalt`, `VISITOR_COOKIE`, the schemas, `rawEventSchema`, `toRawEvent`, `fromRawEvent` |
+| `alchemy-analytics/basin`          | `Basin`, `basinFoundation`, `basinStream`, `icebergSink`, `EVENTS_TABLE`                                                                                                                                       |
+| `alchemy-analytics/ingest`         | `withIngestRoute`, `ingestEvents`, `IngestBatchSchema`, the ingest limits                                                                                                                                      |
+| `alchemy-analytics/node`           | `NodeEventSink`, `nodeEventSink`, the buffer defaults                                                                                                                                                          |
+| `alchemy-analytics/memory`         | `memoryEventsLayer`, `EventSinkMemory` for tests                                                                                                                                                               |
+| `alchemy-analytics/wide`           | `wideEvent`, `wideLayer`, the field kinds, `refOf`, `refsOf`, `wideSender`                                                                                                                                     |
+| `alchemy-analytics/wide-collector` | `withWideCollector`                                                                                                                                                                                            |
 
 ## Worker: one layer, one line
 
@@ -148,7 +149,7 @@ The route checks in this order, and it reads the body only after authentication 
 3. A declared `Content-Length` over `maxBodyBytes` gets `413` before the body is read. A header that is not plain decimal digits is ignored, and the streamed count decides.
 4. The body is streamed and counted. Once it passes `maxBodyBytes`, the route stops reading and returns `413`.
 5. A batch with more than `maxEvents` events gets `413`, and none of it is written.
-6. Any invalid event gets `400`, and none of the batch is written.
+6. Any invalid event gets `400`, and none of the batch is written. So does a wide event, which has [its own collector](#receiving-them).
 7. A sink failure gets `502`. Success is `202` with `{ "accepted": n }`.
 
 | `withIngestRoute` option | Default                | Name in code             |
@@ -247,6 +248,52 @@ A `personRef`, a `clientRef` and a trace id that came from the caller are record
 **Refs and keys**
 
 A ref looks like `r2_` and 32 hex digits; the number is the key's version. To rotate, give the new key the next version and move the old one to `previous`. `refsOf` returns a value's ref under every key you still hold, which is what finding or erasing a person needs. `toolCall.personFields` lists the fields to look in.
+
+### Sending from a host that isn't a Worker
+
+A serverless host can freeze a process as soon as it has answered, so a sink that sends on a timer may never send. `wideSender` posts each event once, when you run it.
+
+```ts
+const events = wideLayer({
+  ...origin,
+  // Next.js on Vercel. `after` keeps the function alive until the send ends.
+  runInBackground: (send) => Effect.sync(() => after(() => Effect.runPromise(send))),
+}).pipe(
+  Layer.provide(wideSender({ secret, url: "https://collector.example.com/_analytics/wide" })),
+);
+```
+
+It tries 3 times when the collector is busy, broken or out of reach, with the same `messageId` each time, so a repeat counts once. A refusal that won't change isn't tried again. With neither `secret` nor `url` it sends nothing.
+
+### Receiving them
+
+On your Worker, `withWideCollector` checks each event against its contract again and writes it to the `EventSink`, such as `Basin`.
+
+```ts
+const fetch = withWideCollector({
+  accepted: (counts) => addToCounter(counts),
+  admit: (tenant, events) => allowance(tenant, events),
+  credentials: [
+    { secrets: [customerSecret], tenant: "t_8f3k" },
+    { owns: (tenant) => isOurCustomer(tenant), secrets: [productSecret] },
+  ],
+  events: [toolCall],
+})(app).pipe(Effect.provideContext(basin));
+```
+
+- **`202` means kept.** It is sent only after the stream confirms the rows.
+- **Who may write for whom.** A customer's secret writes for that customer only. A product's secret writes for the customers it owns; the product takes the tenant from the caller it has just authenticated, never from the request.
+- **Two secrets can work at once,** so you can replace one without losing events. A secret listed for two callers is refused.
+- **`accepted`** counts rows per tenant and hour. Keep it outside the table. It counts repeats, so compare it with `landed + repeats` from the hourly query, not with `landed`.
+- **`admit`** is your limit per tenant.
+- A batch with any event outside its contract is refused whole. The log says how many events and which kind of error, never a value.
+
+- **Deploy the collector before the app** when you add a label or a field. Until it knows them it refuses those events with a `400`, and the app doesn't try a `400` again.
+- **It can't tell where a trace id came from.** The app leaves out one that a stranger sent. The collector only checks the shape.
+
+When an event isn't written, the app logs why, such as `NotAccepted 401` for a wrong secret, `NotAccepted 503` for an outage or `NotAccepted 0` for no answer.
+
+The general ingest route refuses wide events, because it takes any body. Give the two routes different secrets.
 
 ## Queries
 

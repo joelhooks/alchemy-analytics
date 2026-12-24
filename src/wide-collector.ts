@@ -1,0 +1,235 @@
+import { Clock, DateTime, Effect, Option, Schema } from "effect";
+import type { Redacted } from "effect";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import type * as HttpServerResponse from "effect/http/HttpServerResponse";
+
+import { describeFailure } from "./describe-failure.js";
+import { EventSink } from "./event-sink.js";
+import {
+  IngestRejection,
+  bearerOf,
+  pathOf,
+  readBatch,
+  reject,
+  respond,
+  respondToRejection,
+  secretMatches,
+} from "./ingest-request.js";
+import type { BatchLimits } from "./ingest-request.js";
+import { EventSourceSchema, MessageIdSchema, RawEventSchema } from "./schemas.js";
+import type { RawEvent } from "./schemas.js";
+import { decodeWideBody } from "./wide-event.js";
+import type { WideBody } from "./wide-event.js";
+
+export const WIDE_COLLECTOR_PATH = "/_analytics/wide";
+
+/**
+ * Who a secret belongs to. A customer's own secret names the customer. A product's secret sends for
+ * all its customers, so the product says which one, from the caller it has just authenticated, and
+ * `owns` confirms that customer is the product's.
+ */
+export type WideCredential = {
+  /** Two secrets may work at once, so one can be replaced without losing events. */
+  readonly secrets: readonly Redacted.Redacted[];
+} & (
+  | { readonly owns: (tenant: string) => Effect.Effect<boolean>; readonly tenant?: never }
+  | { readonly owns?: never; readonly tenant: string }
+);
+
+export interface Accepted {
+  readonly events: number;
+  /** The UTC hour the events happened in, such as `2026-01-01T09`. */
+  readonly hour: string;
+  readonly tenant: string;
+}
+
+export interface WideCollectorOptions extends BatchLimits {
+  /** Counts what the stream confirmed, somewhere other than the table, so loss can be seen. */
+  readonly accepted: (counts: readonly Accepted[]) => Effect.Effect<void>;
+  /** Whether this tenant may write this many more events now. */
+  readonly admit: (tenant: string, events: number) => Effect.Effect<boolean>;
+  readonly credentials: readonly WideCredential[];
+  /** Every event this collector takes. Any other is refused. */
+  readonly events: readonly WideBody[];
+  readonly path?: string;
+}
+
+const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const MAX_AHEAD_MS = 5 * 60 * 1000;
+const HOUR_LENGTH = "2026-01-01T09".length;
+
+const decodeSent = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    body: Schema.Struct({ event: Schema.String, service: Schema.String, tenant: Schema.String }),
+    messageId: MessageIdSchema,
+    server: Schema.Struct({ receivedAt: Schema.String }),
+    source: EventSourceSchema,
+  }),
+);
+
+const decodeRawEvent = Schema.decodeUnknownEffect(RawEventSchema);
+
+const HasBody = Schema.decodeUnknownEffect(Schema.Struct({ body: Schema.Unknown }));
+
+const credentialFor = Effect.fnUntraced(function* credentialFor(
+  presented: string,
+  credentials: readonly WideCredential[],
+) {
+  // Every secret is compared, so the time taken says nothing about which one was close.
+  // oxlint-disable-next-line unicorn/no-array-method-this-argument -- Effect.filter is the Effect combinator, not an array method.
+  const matches = yield* Effect.filter(credentials, ({ secrets }) =>
+    // oxlint-disable-next-line unicorn/no-array-method-this-argument -- Effect.forEach is the Effect combinator, not an array method.
+    Effect.forEach(secrets, (secret) => secretMatches(presented, secret)).pipe(
+      Effect.map((results) => results.includes(true)),
+    ),
+  );
+
+  // A secret that belongs to two callers proves neither.
+  return matches.length === 1 ? Option.fromUndefinedOr(matches[0]) : Option.none();
+});
+
+const timeWithin = (sent: string, now: number) =>
+  DateTime.make(sent).pipe(
+    Option.filter((instant) => {
+      const at = DateTime.toEpochMillis(instant);
+
+      return at >= now - MAX_AGE_MS && at <= now + MAX_AHEAD_MS;
+    }),
+    Option.map((instant) => DateTime.formatIso(instant)),
+  );
+
+/** Checks one event against its contract and rebuilds everything around the body. */
+const checkEvent = (contracts: ReadonlyMap<string, WideBody>, now: number) =>
+  Effect.fnUntraced(function* check(sent: unknown) {
+    const { body, messageId, server, source } = yield* decodeSent(sent);
+    const contract = yield* Effect.fromOption(Option.fromUndefinedOr(contracts.get(body.event)));
+    const receivedAt = yield* Effect.fromOption(timeWithin(server.receivedAt, now));
+    const stored = yield* decodeWideBody(contract, (yield* HasBody(sent)).body);
+
+    const event = yield* decodeRawEvent({
+      anonymousId: "none",
+      body: stored,
+      identityMode: "daily",
+      messageId,
+      server: { host: body.service, receivedAt },
+      source,
+      v: 1,
+    });
+
+    return { event, tenant: body.tenant };
+  });
+
+const mayWrite = (credential: WideCredential, tenant: string) =>
+  credential.owns === undefined
+    ? Effect.succeed(credential.tenant === tenant)
+    : credential.owns(tenant);
+
+const countsOf = (tenant: string, events: readonly RawEvent[]): readonly Accepted[] => {
+  const hours = new Map<string, number>();
+
+  for (const { server } of events) {
+    const hour = server.receivedAt.slice(0, HOUR_LENGTH);
+    hours.set(hour, (hours.get(hour) ?? 0) + 1);
+  }
+
+  return [...hours].map(([hour, count]) => ({ events: count, hour, tenant }));
+};
+
+export const collectWideEvents = (options: WideCollectorOptions) => {
+  const contracts = new Map(options.events.map((contract) => [contract.name, contract]));
+
+  return Effect.gen(function* handleWideBatch() {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+
+    if (request.method !== "POST") {
+      return yield* reject(405, "method not allowed");
+    }
+
+    const credential = yield* credentialFor(
+      bearerOf(request.headers.authorization),
+      options.credentials,
+    );
+
+    if (Option.isNone(credential)) {
+      return yield* reject(401, "unauthorized");
+    }
+
+    const now = yield* Clock.currentTimeMillis;
+
+    const checked = yield* readBatch(request, options).pipe(
+      Effect.flatMap((batch) =>
+        // oxlint-disable-next-line unicorn/no-array-method-this-argument -- Effect.forEach is the Effect combinator, not an array method.
+        Effect.forEach(batch, checkEvent(contracts, now)).pipe(
+          Effect.tapCause((cause) =>
+            Effect.logWarning(
+              `wide collector refused a batch of ${String(batch.length)}: ${describeFailure(cause)}`,
+            ),
+          ),
+          Effect.mapError(() => new IngestRejection({ reason: "invalid event", status: 400 })),
+        ),
+      ),
+    );
+
+    const [first] = checked;
+
+    if (first === undefined) {
+      return respond(202, { accepted: 0 });
+    }
+
+    const { tenant } = first;
+
+    // One tenant to a batch, so one that is over its limit never holds up another.
+    if (checked.some((event) => event.tenant !== tenant)) {
+      return yield* reject(400, "a batch holds one tenant");
+    }
+
+    if (!(yield* mayWrite(credential.value, tenant))) {
+      return yield* reject(403, "not this credential's tenant");
+    }
+
+    if (!(yield* options.admit(tenant, checked.length))) {
+      return yield* reject(429, "too many events for now");
+    }
+
+    const sink = yield* EventSink;
+    const events = checked.map(({ event }) => event);
+
+    yield* sink
+      .send(events)
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            `wide collector could not write a batch of ${String(events.length)}: ${describeFailure(cause)}`,
+          ).pipe(Effect.andThen(reject(502, "sink unavailable"))),
+        ),
+      );
+
+    // The rows are safe by now. A lost count must not make the app send them again.
+    yield* options
+      .accepted(countsOf(tenant, events))
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            `wide collector could not count ${String(events.length)} events: ${describeFailure(cause)}`,
+          ),
+        ),
+      );
+
+    return respond(202, { accepted: events.length });
+  }).pipe(
+    Effect.catchTag("IngestRejection", (rejection) =>
+      Effect.succeed(respondToRejection(rejection)),
+    ),
+  );
+};
+
+export const withWideCollector =
+  (options: WideCollectorOptions) =>
+  <E, R>(app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
+    Effect.gen(function* routeWide() {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+
+      return pathOf(request) === (options.path ?? WIDE_COLLECTOR_PATH)
+        ? yield* collectWideEvents(options)
+        : yield* app;
+    });

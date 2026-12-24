@@ -3,6 +3,7 @@ import type { Duration } from "effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
+import { describeFailure } from "./describe-failure.js";
 import { EventSink } from "./event-sink.js";
 import {
   MAX_HEADER_LENGTH,
@@ -118,7 +119,7 @@ const recordRequest = <RB>(
         .send([event])
         .pipe(
           Effect.catchCause((cause) =>
-            Effect.logWarning("event sink rejected a request event", cause),
+            Effect.logWarning(`event sink rejected a request event: ${describeFailure(cause)}`),
           ),
         ),
     );
@@ -139,7 +140,9 @@ const shouldSkip = <RB>(options: CaptureOptions<RB>, url: string) =>
     ? Effect.succeed(false)
     : Effect.try(() => options.skip?.(new URL(url, "https://localhost").pathname) === true).pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("event capture could not apply skip", cause).pipe(Effect.as(false)),
+          Effect.logWarning(`event capture could not apply skip: ${describeFailure(cause)}`).pipe(
+            Effect.as(false),
+          ),
         ),
       );
 
@@ -163,7 +166,9 @@ export const withEventCapture =
           orElse: () => Effect.logWarning("event capture timed out").pipe(Effect.as(response)),
         }),
         Effect.catchCause((cause) =>
-          Effect.logWarning("event capture failed", cause).pipe(Effect.as(response)),
+          Effect.logWarning(`event capture failed: ${describeFailure(cause)}`).pipe(
+            Effect.as(response),
+          ),
         ),
       );
     });

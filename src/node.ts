@@ -4,6 +4,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 
+import { describeFailure } from "./describe-failure.js";
 import { EventSink } from "./event-sink.js";
 import { IngestBatchSchema } from "./ingest.js";
 import type { RawEvent } from "./schemas.js";
@@ -75,7 +76,9 @@ export const nodeEventSink = (options: NodeEventSinkOptions) =>
           ),
           Effect.timeout(options.requestTimeout ?? DEFAULT_REQUEST_TIMEOUT),
           Effect.catchCause((cause) =>
-            Effect.logWarning(`event ingest dropped a batch of ${events.length}`, cause),
+            Effect.logWarning(
+              `event ingest dropped a batch of ${events.length}: ${describeFailure(cause)}`,
+            ),
           ),
           Effect.asVoid,
         );
@@ -104,7 +107,9 @@ export const nodeEventSink = (options: NodeEventSinkOptions) =>
       // post already logs its own failures; this keeps an unforeseen one from ending the loop unseen.
       const drain = take.pipe(
         Effect.andThen(postPending),
-        Effect.catchCause((cause) => Effect.logWarning("event sink drain failed", cause)),
+        Effect.catchCause((cause) =>
+          Effect.logWarning(`event sink drain failed: ${describeFailure(cause)}`),
+        ),
       );
       const closed = yield* Ref.make(false);
 
@@ -157,7 +162,9 @@ export const nodeEventSink = (options: NodeEventSinkOptions) =>
                           ),
                     ),
                     Effect.catchCause((cause) =>
-                      Effect.logWarning(`event sink dropped ${events.length} events`, cause),
+                      Effect.logWarning(
+                        `event sink dropped ${events.length} events: ${describeFailure(cause)}`,
+                      ),
                     ),
                   ),
             ),

@@ -1,5 +1,6 @@
 import { Clock, DateTime, Effect, Schema } from "effect";
 
+import { describeFailure } from "./describe-failure.js";
 import { EventSink } from "./event-sink.js";
 import { RawEventSchema } from "./schemas.js";
 import type { BodySchema, EventSource, IdentityMode } from "./schemas.js";
@@ -37,5 +38,9 @@ export const captureEvent = <Body extends BodySchema>(options: CaptureEventOptio
       });
 
       yield* sink.send([event]);
-    }).pipe(Effect.catchCause((cause) => Effect.logWarning("event capture failed", cause)));
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning(`event capture failed: ${describeFailure(cause)}`),
+      ),
+    );
 };
