@@ -48,6 +48,27 @@ Basin({
 
 **Clean-up can stop without telling you.** Cloudflare runs it with a token the catalog stores. We expect it to stop if that token expires. Each table's `maintenance-configs` in Cloudflare's API has a `next_eligible_at`. It moves forward after a run, so check daily that it isn't stuck in the past.
 
+## Sweep up what refused writes leave behind
+
+**Snapshot expiry doesn't remove everything.** It only clears files that a snapshot once used. Cloudflare's docs say so: "Files that were not previously referenced by a snapshot will not be cleaned up." We found two kinds:
+
+- **Whole rows, left by this tool.** When Basin refuses a delete because of too many commits, the files already written stay in storage. They're copies of the rows that were being kept. If one of those people asks to be deleted later, `erase.py` can't reach the copies.
+- **Samples of rows, in index files.** Iceberg notes the lowest and highest value of each column. Here that can be a whole event. After its first clean-up, a table with three months of history still had 80 unused index files, and nine of them held events. We don't know which writes left them.
+
+Run this every day, with the same variables as `erase.py`:
+
+```sh
+uv run --locked sweep.py            # count
+uv run --locked sweep.py --delete   # really delete. This can't be undone.
+```
+
+- It takes a file only if no kept snapshot uses it and it's at least 3 days old, so a write in progress is safe.
+- It stops if it can't read an index file, or if a file the table uses isn't in the listing.
+- It only touches `.parquet` and `.avro` files in the table's own folder.
+- The token has to be able to list and delete objects in the bucket.
+
+**We haven't run it on Cloudflare yet.** Count first, and compare the number with what you expect.
+
 ### What we measured
 
 On December 24, 2026 we ran this on a real Basin table: 10,058 made-up rows, 4,244 of them deleted while another writer added more. Expiry was set to 1 minute, keeping 1 snapshot.
@@ -65,16 +86,21 @@ On December 24, 2026 we ran this on a real Basin table: 10,058 made-up rows, 4,2
 - The search decoded every file in the bucket, and found every deleted row on its first run, so a 0 means something.
 - **Old table descriptions stay.** Iceberg's `metadata.json` files still held a test value we had put in a table property. They never held a row. Don't put anything private in a table property.
 
-**So expect the expiry age plus about an hour, for each delete.** A departing customer's wait counts from the second delete, a day after the first. With a 7-day expiry, tell them 10 days. That was one table and one clean-up run, so check the files each time before you promise anything.
+**This table was too new to show the leftovers above.** So don't promise a customer a number of days until the sweep has run on your table and a search of every file, index files included, finds nothing. We're aiming for 10 days with a 7-day expiry: the second delete a day after the first, then 7 days, then clean-up.
+
+Cloudflare cleared about 10,000 snapshots per hourly run on a table with 23,621. If you turn expiry on late, allow for that.
 
 When a customer leaves:
 
 1. Stop their credential.
 2. Delete their rows, and again a day later.
-3. Wait for the expiry age and the next clean-up, then check the files.
-4. Destroy their ref keys last. You need the keys to find a person's rows.
-5. Never give their tenant id to anyone else.
+3. Make sure something else is written to the table after the last delete. Until then, the delete's own index file still holds a sample of what it removed.
+4. Wait for the expiry age, the next clean-up and the daily sweep. Then search every file in the bucket for their tenant id, index files included.
+5. Destroy their ref keys last. You need the keys to find a person's rows.
+6. Never give their tenant id to anyone else.
 
 ## Check it
 
 `uv run --locked proof.py 40` runs the job on 40 random histories of a local table. It checks that exactly the right rows go, that repeats and neighbours stay, that a second pass finds nothing, that late rows are caught, and that another writer doesn't stop it.
+
+`uv run --locked sweep_proof.py 20` does the same for the sweep. It has commits refused partway, then checks that every kept snapshot still reads the same, that no data file holds a row nobody can read, and that a write landing mid-sweep is left alone.
