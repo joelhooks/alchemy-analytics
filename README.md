@@ -66,7 +66,11 @@ const fetch = withEventCapture({
 | `${id}EventsSink`     | Iceberg sink: zstd Parquet, namespace `default`, table `events_raw` |
 | `${id}EventsPipeline` | `INSERT INTO <sink> SELECT * FROM <stream>`                         |
 
-The catalog, sink and pipeline are declared at deploy time only. They need `EVENTS_SINK_TOKEN`, an R2 admin read-and-write token, in the deploying process's environment. The token is never bound to the Worker. **It can read and write every bucket in your Cloudflare account.** We tried one limited to a single bucket's files and catalog, and Cloudflare refused to make the sink: "the provided token is not authorized the provided bucket or account_id". So use it only when you deploy, and never put it in an app. Changing a catalog's compaction or expiry also needs "Workers R2 Data Catalog Write" for the whole account, on the token you deploy with. To declare only the bucket, stream and salt and send nothing, use `basinFoundation({ id })`.
+The catalog, sink and pipeline are declared at deploy time only. They need `EVENTS_SINK_TOKEN`, an R2 admin read-and-write token, in the deploying process's environment. The token is never bound to the Worker. **It can read and write every bucket in your Cloudflare account.** We tried one limited to a single bucket's files and catalog, and Cloudflare refused to make the sink: "the provided token is not authorized the provided bucket or account_id". So use it only when you deploy, and never put it in an app.
+
+Cloudflare also keeps a token to run compaction and expiry with. Set `EVENTS_CATALOG_TOKEN` to one that can read and write only this bucket's files and catalog; our live test's clean-up ran on a token like that. Then a sink token that expires doesn't stop deleted rows from being cleared. Without it, the catalog gets the sink's token, as before. Each token reaches one bucket, so two Basins in one app need two: name them with `Basin({ id, catalogTokenVariable })`.
+
+Changing a catalog's compaction or expiry also needs "Workers R2 Data Catalog Write" for the whole account, on the token you deploy with. To declare only the bucket, stream and salt and send nothing, use `basinFoundation({ id })`.
 
 ### Identity modes
 

@@ -54,7 +54,7 @@ On December 24, 2026 we ran this on a real Basin table: 10,058 made-up rows, 4,2
 - The search decoded every file in the bucket, and found every deleted row on its first run, so a 0 means something.
 - **Old table descriptions stay.** Iceberg's `metadata.json` files still held a test value we had put in a table property. They never held a row. Don't put anything private in a table property.
 
-**So expect the expiry age plus about an hour.** That was one table and one clean-up run, so check the files each time before you promise anything.
+**So expect the expiry age plus about an hour, for each delete.** A departing customer's wait counts from the second delete, a day after the first. With a 7-day expiry, tell them 10 days. That was one table and one clean-up run, so check the files each time before you promise anything.
 
 When a customer leaves:
 

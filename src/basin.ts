@@ -3,7 +3,7 @@ import * as Output from "alchemy/Output";
 import { Random } from "alchemy/Random";
 import { retain } from "alchemy/RemovalPolicy";
 import * as RuntimeContext from "alchemy/RuntimeContext";
-import { Config, ConfigProvider, Effect, Layer, Redacted, Schema } from "effect";
+import { Config, ConfigProvider, Effect, Layer, Option, Redacted, Schema } from "effect";
 
 import { EventSinkError } from "./event-sink-error.js";
 import { EventSink } from "./event-sink.js";
@@ -11,6 +11,11 @@ import { RawEventSchema } from "./schemas.js";
 import { VisitorSalt } from "./visitor-salt.js";
 
 export interface BasinOptions {
+  /**
+   * The environment variable with this bucket's clean-up token. Two Basins in one app need two
+   * names, because each token reaches one bucket.
+   */
+  readonly catalogTokenVariable?: string;
   readonly id: string;
 }
 
@@ -44,6 +49,24 @@ const sinkToken = Config.Redacted("EVENTS_SINK_TOKEN").pipe(
   Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv()),
 );
 
+export const CATALOG_TOKEN_VARIABLE = "EVENTS_CATALOG_TOKEN";
+
+/** Cloudflare keeps this token and runs clean-up with it. Unset or empty, it is the sink's. */
+const catalogTokenFrom = Effect.fnUntraced(function* catalogTokenFrom(
+  variable: string | undefined,
+  fallback: Redacted.Redacted,
+) {
+  if (variable === undefined) {
+    return fallback;
+  }
+
+  const token = yield* Config.option(Config.Redacted(variable)).pipe(
+    Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv()),
+  );
+
+  return Option.isSome(token) ? token.value : fallback;
+});
+
 export type CatalogMaintenance = Pick<
   Cloudflare.R2.DataCatalogProps,
   "compaction" | "snapshotExpiration"
@@ -51,6 +74,8 @@ export type CatalogMaintenance = Pick<
 
 export interface IcebergSinkOptions {
   readonly bucketName: Output.Output<string>;
+  /** See `BasinOptions`. Left out, clean-up runs on the sink's token. */
+  readonly catalogTokenVariable?: string | undefined;
   readonly maintenance?: CatalogMaintenance;
   readonly name: string;
   readonly streamName: Output.Output<string>;
@@ -59,6 +84,7 @@ export interface IcebergSinkOptions {
 
 export const icebergSink = ({
   bucketName,
+  catalogTokenVariable,
   maintenance = {},
   name,
   streamName,
@@ -70,7 +96,7 @@ export const icebergSink = ({
     const catalog = yield* Cloudflare.R2.DataCatalog(`${name}Catalog`, {
       ...maintenance,
       bucketName,
-      token,
+      token: yield* catalogTokenFrom(catalogTokenVariable, token),
     }).pipe(retain());
 
     const sink = yield* Cloudflare.Pipelines.Sink(`${name}Sink`, {
@@ -89,7 +115,7 @@ export const icebergSink = ({
     }).pipe(retain());
   });
 
-export const Basin = ({ id }: BasinOptions) =>
+export const Basin = ({ catalogTokenVariable = CATALOG_TOKEN_VARIABLE, id }: BasinOptions) =>
   Layer.unwrap(
     Effect.gen(function* buildBasinEvents() {
       const { bucket, salt, stream } = yield* basinFoundation({ id });
@@ -97,6 +123,7 @@ export const Basin = ({ id }: BasinOptions) =>
       if (globalThis.__ALCHEMY_RUNTIME__ !== true) {
         yield* icebergSink({
           bucketName: bucket.bucketName,
+          catalogTokenVariable,
           name: `${id}Events`,
           streamName: stream.name,
           table: EVENTS_TABLE,
