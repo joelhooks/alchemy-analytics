@@ -40,6 +40,10 @@
     "./wide": {
       "types": "./dist/wide.d.ts",
       "import": "./dist/wide.js"
+    },
+    "./wide-collector": {
+      "types": "./dist/wide-collector.d.ts",
+      "import": "./dist/wide-collector.js"
     }
   },
   "scripts": {

@@ -1,0 +1,495 @@
+import { describe, expect, it } from "@effect/vitest";
+import { Cause, DateTime, Effect, Layer, Logger, Predicate, Redacted, Schema } from "effect";
+import * as Arbitrary from "effect/Arbitrary";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import { TestClock } from "effect/testing";
+
+import { EventSink, EventSinkError } from "../src/index.js";
+import type { RawEvent } from "../src/index.js";
+import { ingestEvents } from "../src/ingest.js";
+import { WIDE_COLLECTOR_PATH, withWideCollector } from "../src/wide-collector.js";
+import type { Accepted, WideCollectorOptions } from "../src/wide-collector.js";
+import { count, label, personRef, wideEvent, wideLayer, wideSenderWith } from "../src/wide.js";
+
+const URL_ = `https://collector.example.test${WIDE_COLLECTOR_PATH}`;
+
+const secretOf = (name: string) => Redacted.make(`fake-secret-of-${name}`);
+
+const NOW = "2026-01-01T09:30:00.000Z";
+
+const tools = wideEvent({
+  denyReasons: ["missing-permission"],
+  fields: { ownerRef: personRef("actor"), rows: count, tool: label(["summary"]) },
+  name: "test.tool",
+  operations: ["tools/call"],
+});
+
+const PRIVATE = "someone@example.com said hello";
+
+const wideRow = (changes: {
+  readonly body?: Readonly<Record<string, unknown>>;
+  readonly envelope?: Readonly<Record<string, unknown>>;
+  readonly id?: number;
+  readonly receivedAt?: string;
+}) => ({
+  anonymousId: "none",
+  body: {
+    durationMs: 12,
+    event: "test.tool",
+    operation: "tools/call",
+    outcome: "ok",
+    release: "0a1b2c3",
+    service: "hub",
+    tenant: "acme",
+    type: "wide",
+    ...changes.body,
+  },
+  identityMode: "daily",
+  messageId: `0199a3b2-6f1e-7c3d-8a4b-${String(changes.id ?? 1).padStart(12, "0")}`,
+  server: { host: "hub", receivedAt: changes.receivedAt ?? NOW },
+  source: "node",
+  v: 1,
+  ...changes.envelope,
+});
+
+/** A collector with its table, its counter and its log all in memory. */
+const collector = (overrides: Partial<WideCollectorOptions> = {}) => {
+  const landed: RawEvent[] = [];
+  const counted: Accepted[] = [];
+  const lines: string[] = [];
+  const trouble = { counter: false, sink: false };
+
+  const options: WideCollectorOptions = {
+    accepted: (counts) =>
+      trouble.counter
+        ? Effect.die(new Error(PRIVATE))
+        : Effect.sync(() => {
+            counted.push(...counts);
+          }),
+    admit: () => Effect.succeed(true),
+    credentials: [
+      { secrets: [secretOf("acme"), secretOf("acme-next")], tenant: "acme" },
+      {
+        owns: (tenant) => Effect.succeed(["one", "two"].includes(tenant)),
+        secrets: [secretOf("product")],
+      },
+    ],
+    events: [tools],
+    ...overrides,
+  };
+
+  const context = Layer.mergeAll(
+    Layer.succeed(EventSink, {
+      send: (events) =>
+        trouble.sink
+          ? Effect.fail(new EventSinkError({ cause: new TypeError(PRIVATE) }))
+          : Effect.sync(() => {
+              landed.push(...events);
+            }),
+    }),
+    Logger.layer([
+      Logger.make((log) => {
+        lines.push(`${JSON.stringify(log.message)} ${Cause.pretty(log.cause)}`);
+      }),
+    ]),
+  );
+
+  const handle = (request: Request) =>
+    withWideCollector(options)(Effect.succeed(HttpServerResponse.empty({ status: 404 }))).pipe(
+      Effect.provideService(
+        HttpServerRequest.HttpServerRequest,
+        HttpServerRequest.fromWeb(request),
+      ),
+      Effect.provide(context),
+    );
+
+  return {
+    counted,
+    handle,
+    landed,
+    lines,
+    post: (events: readonly unknown[], secret = secretOf("acme")) =>
+      handle(
+        new Request(URL_, {
+          body: JSON.stringify({ events }),
+          headers: { authorization: `Bearer ${Redacted.value(secret)}` },
+          method: "POST",
+        }),
+      ).pipe(Effect.map(({ status }) => status)),
+    trouble,
+  };
+};
+
+const atNow = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* setClock() {
+    yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe(NOW)));
+
+    return yield* work;
+  });
+
+const Reply = Schema.Literals(["fine", "lostReply", "broken", "busy", "refused"]);
+
+type Collector = ReturnType<typeof collector>;
+
+/** Carries each post to the collector, with whatever goes wrong on the way there or back. */
+const network = (target: Collector, replies: readonly (typeof Reply.Type)[]) => {
+  const tries: string[] = [];
+
+  const layer = Layer.succeed(
+    HttpClient.HttpClient,
+    HttpClient.make((request, url) =>
+      Effect.gen(function* carry() {
+        const reply = replies[tries.length] ?? "fine";
+        const body =
+          request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
+        tries.push(body);
+
+        const answer = (status: number) =>
+          HttpClientResponse.fromWeb(request, new Response(null, { status }));
+
+        if (reply === "broken" || reply === "busy") {
+          return answer(reply === "busy" ? 429 : 503);
+        }
+
+        const unreachable = new HttpClientError.HttpClientError({
+          reason: new HttpClientError.TransportError({ request }),
+        });
+
+        if (reply === "refused") {
+          return yield* unreachable;
+        }
+
+        const { status } = yield* target.handle(
+          new Request(url, { body, headers: { ...request.headers }, method: "POST" }),
+        );
+
+        return reply === "lostReply" ? yield* unreachable : answer(status);
+      }),
+    ),
+  );
+
+  return { layer, tries };
+};
+
+const sendFrom = (
+  net: ReturnType<typeof network>,
+  { secret = secretOf("acme"), tenant = "acme" } = {},
+) =>
+  tools.observe("tools/call", tools.note({ rows: 3, tool: "summary" })).pipe(
+    Effect.provide(
+      wideLayer({
+        keys: { current: { secret: Redacted.make("k".repeat(40)), version: 1 } },
+        release: "0a1b2c3",
+        runInBackground: (send) => send,
+        service: "hub",
+        tenant,
+      }).pipe(
+        Layer.provide(
+          wideSenderWith({ retryDelay: "1 millis", secret, url: URL_ }).pipe(
+            Layer.provide(net.layer),
+          ),
+        ),
+      ),
+    ),
+  );
+
+const bodyOf = (event: RawEvent | undefined, name: string) =>
+  Predicate.hasProperty(event?.body, name) ? event.body[name] : undefined;
+
+describe("from the app to the table", () => {
+  it.live.prop(
+    "one event survives a bad network, and a repeat keeps its id",
+    { replies: Arbitrary.array(Arbitrary.schema(Reply), { maxLength: 4 }) },
+    ({ replies }) =>
+      Effect.gen(function* badNetwork() {
+        const target = collector();
+        const net = network(target, replies);
+        yield* sendFrom(net);
+
+        const firstThree = [0, 1, 2].map((index) => replies[index] ?? "fine");
+        const settled = firstThree.indexOf("fine");
+        const expectedTries = settled === -1 ? 3 : settled + 1;
+        const arrived = firstThree
+          .slice(0, expectedTries)
+          .filter((reply) => reply === "fine" || reply === "lostReply").length;
+
+        expect(net.tries).toHaveLength(expectedTries);
+        expect(new Set(net.tries).size).toBe(1);
+        expect(target.landed).toHaveLength(arrived);
+        expect(new Set(target.landed.map(({ messageId }) => messageId)).size).toBe(
+          Math.min(arrived, 1),
+        );
+      }),
+    { arbitrary: { runs: 60 } },
+  );
+
+  it.live("a refusal that will not change is not tried again", () =>
+    Effect.gen(function* refusedForGood() {
+      const target = collector();
+      const net = network(target, []);
+      yield* sendFrom(net, { secret: secretOf("nobody") });
+      yield* sendFrom(net, { tenant: "someone-else" });
+
+      expect(net.tries).toHaveLength(2);
+      expect(target.landed).toHaveLength(0);
+    }),
+  );
+
+  it.live("with no collector set the sender is silent, and half a setting is reported", () =>
+    Effect.gen(function* senderOff() {
+      const target = collector();
+
+      for (const [settings, warned] of [
+        [{ secret: undefined, url: undefined }, 0],
+        [{ secret: secretOf("acme"), url: undefined }, 1],
+        [{ secret: secretOf("acme"), url: "http://collector.example.test/x" }, 1],
+      ] as const) {
+        const net = network(target, []);
+        const lines: string[] = [];
+
+        yield* Effect.gen(function* send() {
+          yield* (yield* EventSink).send([]);
+        }).pipe(
+          Effect.provide(
+            wideSenderWith(settings).pipe(
+              Layer.provide(net.layer),
+              Layer.provideMerge(
+                Logger.layer([
+                  Logger.make((log) => {
+                    lines.push(JSON.stringify(log.message));
+                  }),
+                ]),
+              ),
+            ),
+          ),
+        );
+
+        expect(net.tries).toHaveLength(0);
+        expect(lines).toHaveLength(warned);
+      }
+    }),
+  );
+});
+
+describe("the collector checks everything again", () => {
+  it.effect.prop(
+    "a row outside the contract is refused whole, and nothing of it is kept or logged",
+    {
+      bad: Arbitrary.schema(
+        Schema.Literals([
+          "actorRef",
+          "event",
+          "operation",
+          "ownerRef",
+          "release",
+          "rows",
+          "service",
+          "tool",
+          "traceId",
+          "undeclared",
+        ]),
+      ),
+      goodFirst: Arbitrary.schema(Schema.Boolean),
+    },
+    ({ bad, goodFirst }) =>
+      Effect.gen(function* outsideContract() {
+        const target = collector();
+        const wrong = wideRow({ body: { [bad]: PRIVATE }, id: 2 });
+
+        expect(yield* target.post(goodFirst ? [wideRow({}), wrong] : [wrong])).toBe(400);
+        expect(target.landed).toHaveLength(0);
+        expect(target.counted).toHaveLength(0);
+        expect(target.lines).toHaveLength(1);
+        expect(target.lines[0]).toContain(`a batch of ${goodFirst ? "2" : "1"}`);
+        expect(target.lines.join("\n")).not.toContain("someone@example.com");
+      }).pipe(atNow),
+  );
+
+  it.effect("whatever surrounds the row is rebuilt, never copied", () =>
+    Effect.gen(function* rebuilt() {
+      const target = collector();
+
+      yield* target.post([
+        wideRow({
+          envelope: {
+            anonymousId: PRIVATE,
+            identityMode: "persistent",
+            server: {
+              city: PRIVATE,
+              host: PRIVATE,
+              ipHash: PRIVATE,
+              receivedAt: NOW,
+              userAgent: PRIVATE,
+            },
+          },
+        }),
+      ]);
+
+      expect(JSON.stringify(target.landed)).not.toContain("someone@example.com");
+      expect(target.landed[0]).toMatchObject({
+        anonymousId: "none",
+        identityMode: "daily",
+        server: { host: "hub", receivedAt: NOW },
+      });
+      expect(target.counted).toStrictEqual([{ events: 1, hour: "2026-01-01T09", tenant: "acme" }]);
+    }).pipe(atNow),
+  );
+
+  it.effect("an event from the far past or the future is refused", () =>
+    Effect.gen(function* times() {
+      const target = collector();
+
+      const statuses = yield* Effect.forEach(
+        [
+          "2025-12-31T09:29:59.000Z",
+          "2026-01-01T09:35:01.000Z",
+          PRIVATE,
+          "2026-01-01T09:34:59.000Z",
+        ],
+        (receivedAt) => target.post([wideRow({ receivedAt })]),
+      );
+
+      expect(statuses).toStrictEqual([400, 400, 400, 202]);
+    }).pipe(atNow),
+  );
+
+  it.effect("the general ingest route will not take a wide event", () =>
+    Effect.gen(function* sideDoor() {
+      const landed: RawEvent[] = [];
+
+      const response = yield* ingestEvents({ secret: secretOf("general") }).pipe(
+        Effect.provideService(
+          HttpServerRequest.HttpServerRequest,
+          HttpServerRequest.fromWeb(
+            new Request("https://app.example.test/_analytics/ingest", {
+              body: JSON.stringify({ events: [wideRow({ body: { note: PRIVATE } })] }),
+              headers: { authorization: `Bearer ${Redacted.value(secretOf("general"))}` },
+              method: "POST",
+            }),
+          ),
+        ),
+        Effect.provideService(EventSink, {
+          send: (events) =>
+            Effect.sync(() => {
+              landed.push(...events);
+            }),
+        }),
+      );
+
+      expect(response.status).toBe(400);
+      expect(landed).toHaveLength(0);
+    }),
+  );
+});
+
+const twoRows = (tenant: string) => [
+  wideRow({ body: { tenant } }),
+  wideRow({ body: { tenant }, id: 2 }),
+];
+
+describe("one customer cannot write as another", () => {
+  it.effect.prop(
+    "a credential writes only for the tenants it speaks for",
+    {
+      secret: Arbitrary.schema(Schema.Literals(["acme", "acme-next", "product", "nobody", ""])),
+      tenant: Arbitrary.schema(
+        Schema.Literals(["acme", "acme2", "acm", "one", "two", "three", "unknown"]),
+      ),
+    },
+    ({ secret, tenant }) =>
+      Effect.gen(function* tenants() {
+        const target = collector();
+        const status = yield* target.post([wideRow({ body: { tenant } })], secretOf(secret));
+
+        const allowed: Readonly<Record<string, readonly string[]>> = {
+          acme: ["acme"],
+          "acme-next": ["acme"],
+          product: ["one", "two"],
+        };
+
+        const isKnown = Object.hasOwn(allowed, secret);
+        const isAllowed = allowed[secret]?.includes(tenant) === true;
+        const refused = isKnown ? 403 : 401;
+
+        expect(status).toBe(isAllowed ? 202 : refused);
+        expect(target.landed.map((event) => bodyOf(event, "tenant"))).toStrictEqual(
+          isAllowed ? [tenant] : [],
+        );
+      }).pipe(atNow),
+  );
+
+  it.effect("a batch holds one tenant, and a shared secret proves nobody", () =>
+    Effect.gen(function* mixed() {
+      const target = collector();
+
+      expect(
+        yield* target.post(
+          [wideRow({ body: { tenant: "one" } }), wideRow({ body: { tenant: "two" }, id: 2 })],
+          secretOf("product"),
+        ),
+      ).toBe(400);
+
+      const shared = collector({
+        credentials: [
+          { secrets: [secretOf("same")], tenant: "acme" },
+          { secrets: [secretOf("same")], tenant: "other" },
+        ],
+      });
+
+      expect(yield* shared.post([wideRow({})], secretOf("same"))).toBe(401);
+
+      const empty = collector({ credentials: [{ secrets: [Redacted.make("")], tenant: "acme" }] });
+
+      expect(yield* empty.post([wideRow({})], Redacted.make(""))).toBe(401);
+      expect([...target.landed, ...shared.landed, ...empty.landed]).toHaveLength(0);
+    }).pipe(atNow),
+  );
+
+  it.effect("a tenant over its limit is turned away, and the others are not", () =>
+    Effect.gen(function* limits() {
+      const target = collector({
+        admit: (tenant, events) => Effect.succeed(tenant !== "one" || events < 2),
+      });
+
+      expect(yield* target.post(twoRows("one"), secretOf("product"))).toBe(429);
+      expect(yield* target.post(twoRows("two"), secretOf("product"))).toBe(202);
+      expect(target.landed.map((event) => bodyOf(event, "tenant"))).toStrictEqual(["two", "two"]);
+    }).pipe(atNow),
+  );
+});
+
+describe("accepted means kept", () => {
+  it.effect("no 202 without the stream's word, and a lost count does not undo one", () =>
+    Effect.gen(function* confirmed() {
+      const target = collector();
+      target.trouble.sink = true;
+
+      expect(yield* target.post([wideRow({})])).toBe(502);
+      expect(target.counted).toHaveLength(0);
+
+      target.trouble.sink = false;
+      target.trouble.counter = true;
+
+      expect(yield* target.post([wideRow({})])).toBe(202);
+      expect(target.landed).toHaveLength(1);
+      expect(target.lines[0]).toContain("EventSinkError < TypeError");
+      expect(target.lines).toHaveLength(2);
+      expect(target.lines.join("\n")).not.toContain("someone@example.com");
+    }).pipe(atNow),
+  );
+
+  it.effect("other paths and methods are left alone", () =>
+    Effect.gen(function* routes() {
+      const target = collector();
+
+      expect((yield* target.handle(new Request("https://collector.example.test/"))).status).toBe(
+        404,
+      );
+      expect((yield* target.handle(new Request(URL_))).status).toBe(405);
+    }),
+  );
+});

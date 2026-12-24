@@ -45,7 +45,7 @@ const request = HttpServerRequest.fromWeb(new Request("https://app.example.test/
 
 describe("swallowed failures stay visible", () => {
   it.effect.prop(
-    "captureEvent logs exactly one warning with the cause when the sink fails or dies",
+    "captureEvent logs exactly one warning that names the error when the sink fails or dies",
     { failure: Arbitrary.schema(Schema.Literals(["fail", "die"])) },
     ({ failure }) =>
       Effect.gen(function* sinkFailure() {
@@ -56,15 +56,17 @@ describe("swallowed failures stay visible", () => {
         }).pipe(Effect.provide(Layer.mergeAll(brokenSink(failure), recordLogs(lines))));
 
         expect(warnings(lines)).toHaveLength(1);
+        // An error's message can quote the event it refused.
+        expect(warnings(lines)[0]?.text).not.toMatch(/stream down|threw|transport down/u);
         expect(warnings(lines)[0]?.text).toContain(
-          failure === "fail" ? "stream down" : "sink threw",
+          failure === "fail" ? "EventSinkError < Error" : ": Error",
         );
       }),
     { arbitrary: { runs: 20 } },
   );
 
   it.effect.prop(
-    "withEventCapture logs exactly one warning with the cause for any sink or salt failure",
+    "withEventCapture logs exactly one warning that names the error for any sink or salt failure",
     { failure: Arbitrary.schema(SinkFailureSchema) },
     ({ failure }) =>
       Effect.gen(function* captureFailure() {
@@ -81,8 +83,14 @@ describe("swallowed failures stay visible", () => {
 
         expect(Exit.isSuccess(exit)).toBe(true);
         expect(warnings(lines)).toHaveLength(1);
+        // An error's message can quote the event it refused.
+        expect(warnings(lines)[0]?.text).not.toMatch(/stream down|threw|transport down/u);
 
-        const expected = { die: "sink threw", dieSalt: "salt threw", fail: "stream down" }[failure];
+        const expected = {
+          die: ": Error",
+          dieSalt: ": Error",
+          fail: "EventSinkError < Error",
+        }[failure];
 
         expect(warnings(lines)[0]?.text).toContain(expected);
       }),
@@ -90,7 +98,7 @@ describe("swallowed failures stay visible", () => {
   );
 
   it.effect.prop(
-    "the Node sink logs exactly one warning with the cause when the transport defects",
+    "the Node sink logs exactly one warning that names the error when the transport defects",
     { event: rawEvent },
     ({ event }) =>
       Effect.gen(function* transportDefect() {
@@ -125,7 +133,9 @@ describe("swallowed failures stay visible", () => {
         );
 
         expect(warnings(lines)).toHaveLength(1);
-        expect(warnings(lines)[0]?.text).toContain("transport down");
+        // An error's message can quote the event it refused.
+        expect(warnings(lines)[0]?.text).not.toMatch(/stream down|threw|transport down/u);
+        expect(warnings(lines)[0]?.text).toContain("HttpClientError < TransportError");
       }),
     { arbitrary: { runs: 10 } },
   );

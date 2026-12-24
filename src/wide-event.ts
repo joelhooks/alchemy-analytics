@@ -36,6 +36,8 @@ import type { RefKeys } from "./wide-refs.js";
 
 export const DEFAULT_HANDOFF_DEADLINE: Duration.Input = "1 second";
 
+export const DEFAULT_SEND_DEADLINE: Duration.Input = "10 seconds";
+
 export const MAX_STEPS = 50;
 
 export interface WideOrigin {
@@ -52,6 +54,8 @@ export interface WideOptions extends WideOrigin {
   readonly handoffDeadline?: Duration.Input;
   /** Runs the send after the response, e.g. `waitUntil`. It should return at once. */
   readonly runInBackground?: (send: Effect.Effect<void>) => Effect.Effect<void>;
+  /** With `runInBackground`, the longest one send may take, tries included. */
+  readonly sendDeadline?: Duration.Input;
   readonly source?: EventSource;
 }
 
@@ -61,6 +65,7 @@ interface Writer {
   readonly origin: Pick<WideOrigin, "release" | "service" | "tenant">;
   readonly runInBackground: (send: Effect.Effect<void>) => Effect.Effect<void>;
   readonly send: EventSink["Service"]["send"];
+  readonly sendDeadline: Duration.Input;
   readonly source: EventSource;
 }
 
@@ -101,6 +106,7 @@ export const wideLayer = (options: WideOptions) =>
         origin: { release: RELEASE.test(release) ? release : "unknown", service, tenant },
         runInBackground: options.runInBackground ?? ((send) => send),
         send: sink.send,
+        sendDeadline: options.sendDeadline ?? DEFAULT_SEND_DEADLINE,
         source: options.source ?? "node",
       });
     }),
@@ -267,14 +273,24 @@ const idIf = (pattern: RegExp, id: string) => (pattern.test(id) ? id : undefined
 
 const decodeRawEvent = Schema.decodeUnknownEffect(RawEventSchema);
 
+/** What a declared event tells whoever checks its rows: its name and the exact shape of its body. */
+export interface WideBody {
+  readonly body: Schema.Codec<unknown, unknown>;
+  readonly name: string;
+}
+
+/** Reads a row body by its contract. A key the contract doesn't list is refused. */
+export const decodeWideBody = ({ body }: WideBody, sent: unknown) =>
+  Schema.decodeUnknownEffect(body, { onExcessProperty: "error" })(sent);
+
 const WHAT_WENT_WRONG = "A wide event was not written";
 
 /** Gives up at the deadline and never fails. The cause can hold the row, so it is not logged. */
-const bounded = <E>(writer: Writer, work: Effect.Effect<void, E>) =>
+const bounded = <E>(deadline: Duration.Input, work: Effect.Effect<void, E>) =>
   work.pipe(
     Effect.interruptible,
     Effect.timeoutOrElse({
-      duration: writer.deadline,
+      duration: deadline,
       orElse: () => Effect.logWarning(`${WHAT_WENT_WRONG}: it took too long`),
     }),
     Effect.catchCause(() => Effect.logWarning(`${WHAT_WENT_WRONG}: the sink or the row failed`)),
@@ -427,7 +443,7 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
       v: 1,
     });
 
-    yield* writer.runInBackground(bounded(writer, writer.send([event])));
+    yield* writer.runInBackground(bounded(writer.sendDeadline, writer.send([event])));
   });
 
   const finish = Effect.fnUntraced(function* finish(
@@ -442,7 +458,7 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
 
     if (Option.isSome(writer)) {
       yield* bounded(
-        writer.value,
+        writer.value.deadline,
         rowOf(writer.value, operation, current, exit, durationMs, span).pipe(
           Effect.tap((row) =>
             Effect.sync(() => {
