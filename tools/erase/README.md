@@ -21,9 +21,19 @@ uv run --locked erase.py --tenant t_8f3k --ref r1_... --ref r2_... --field actor
 - **It lets other writers carry on.** The first delete sets the table's `write.delete.isolation-level` to `snapshot`. If compaction gets in first, it starts over.
 - **It waits its turn.** Basin refuses a commit when a table has had too many. We saw about 26 go through in 80 seconds. The tool waits 20 seconds and tries again.
 
+## Keep events for so long and no longer
+
+Nothing in Basin deletes old rows. Run this on a schedule:
+
+```sh
+uv run --locked erase.py --older-than-days 90 --delete
+```
+
+It takes every row in the table that arrived before then, of any kind and any customer. The shortest it accepts is 7 days.
+
 ## Deleted isn't erased yet
 
-The old files still hold the rows until their snapshots expire. Turn on snapshot expiry, and don't tell anyone their data is gone until you've checked the files. Iceberg's index files may also keep a short sample of a removed row, 16 characters with PyIceberg.
+The old files still hold the rows until their snapshots expire. Turn on snapshot expiry. Cloudflare runs it with a token the catalog stores, so if that token expires, clean-up stops and nothing says so. Check that it still runs. Don't tell anyone their data is gone until you've checked the files. Iceberg's index files may also keep a short sample of a removed row, 16 characters with PyIceberg.
 
 When a customer leaves:
 

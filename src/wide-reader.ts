@@ -29,8 +29,9 @@ export interface WideReaderOptions extends ReadOptions {
   readonly accountId: string;
   readonly bucket: string;
   /**
-   * Reads every customer's rows, so it stays on the server. Make it read-only and limit it to this
-   * one bucket. It is never the sink's token.
+   * Can read every customer's rows, and most likely every Basin table in the account, because
+   * Cloudflare doesn't grant SQL for one bucket. Make it read-only and keep it in this one service.
+   * It is never the sink's token.
    */
   readonly token: Redacted.Redacted;
 }

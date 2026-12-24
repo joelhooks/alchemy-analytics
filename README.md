@@ -340,7 +340,7 @@ const speed = Effect.gen(function* () {
 
 **Never give a tenant id to a second customer.** The id is all that separates them. If one customer leaves and a new one gets the same id, the new one sees any row that was left behind, and both checks pass. Use random ids, and keep a list of retired ones. Deleting the old rows isn't enough by itself, since one can arrive late.
 
-The token reads every customer's rows. Keep it on the server, make it read-only, limit it to that bucket, and keep the ref keys where it can't reach them. This package can't stop an app that uses the token with its own SQL, so don't give the token to anything else.
+**Treat the token as able to read every Basin table in your Cloudflare account.** Cloudflare grants SQL reading for the whole account, not for one bucket. We haven't tested whether limiting its file access holds it back, so don't count on that. Make it read-only, keep it inside the one service that owns the data, never give it to a customer, and keep the ref keys where it can't reach them. This package can't stop an app that uses the token with its own SQL, so don't give the token to anything else.
 
 ## Queries
 

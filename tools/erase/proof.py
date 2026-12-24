@@ -188,6 +188,29 @@ type(table).delete = plain
 table.refresh()
 assert job.rows_of(table) == [keep]
 
+# The age limit: exactly the rows that arrived before it, whoever they belong to.
+table = catalog.create_table("default.ages", SCHEMA, partition_spec=PartitionSpec(PartitionField(1, 1000, DayTransform(), "day")))
+today = dt.datetime(2026, 6, 1, 12)
+arrivals = [today - dt.timedelta(days=90, seconds=second) for second in (-86400, -1, 0, 1, 86400)] + [today, today - dt.timedelta(days=400)]
+values = [json.dumps({"messageId": f"age{n}", "body": {"type": "wide" if n % 2 else "request", "tenant": TENANTS[n % 3]}}) for n in range(len(arrivals))]
+for arrived, value in zip(arrivals, values):
+    table.append(pa.table({"__ingest_ts": [arrived], "value": [value]}, schema=ARROW))
+limit = job.Older(90)
+young = sorted(value for arrived, value in zip(arrivals, values) if arrived >= today - dt.timedelta(days=90))
+assert job.expire(table, limit, today, dry_run=True) == len(values) - len(young) == 3
+assert len(job.rows_of(table)) == len(values), "counting by age deleted something"
+assert job.expire(table, limit, today, dry_run=False) == 3
+assert job.rows_of(table) == young, "the age limit took or left the wrong rows"
+assert job.expire(table, limit, today, dry_run=False) == 0
+
+# The same from the command line, against the real clock.
+now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0)
+table.append(pa.table({"__ingest_ts": [now - dt.timedelta(days=100), now - dt.timedelta(days=80)], "value": [values[0], values[1]]}, schema=ARROW))
+before = len(job.rows_of(table))
+with contextlib.redirect_stdout(io.StringIO()) as said:
+    assert job.run(table, limit, delete=False) == 0
+assert json.loads(said.getvalue())["would delete"] >= 1 and len(job.rows_of(table)) == before, "a count by age deleted rows"
+
 # One junk row must not stop a delete, or be deleted by it.
 table = catalog.create_table("default.junk", SCHEMA_LOOSE)
 ann = PEOPLE["ann"][0]
@@ -237,6 +260,9 @@ for wrong in (
     ("--tenant", "acme", "--ref", ann),
     ("--tenant", "acme", "--whole-tenant", "--ref", ann, "--field", "actorRef"),
     ("--tenant", "", "--whole-tenant"),
+    ("--older-than-days", "0"),
+    ("--older-than-days", "-90"),
+    ("--older-than-days", "90", "--tenant", "acme", "--whole-tenant"),
     ("--message", "0199a3b2-6f1e-7c3d-8a4b-000000000001\n"),
     ("--message", "0199a3b2-6f1e-7c3d-8a4b-000000000001", "--tenant", "acme"),
 ):
