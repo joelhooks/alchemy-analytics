@@ -22,7 +22,10 @@
         "allowedUnstableApis": [
           "effect/Arbitrary",
           "@effect/vitest",
+          "effect/crypto/CryptoError",
           "effect/crypto/Digest",
+          "effect/crypto/Mac",
+          "effect/crypto/SecureRandom",
           "effect/http/Cookies",
           "effect/http/FetchHttpClient",
           "effect/http/HttpClient",

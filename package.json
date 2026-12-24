@@ -36,6 +36,10 @@
     "./node": {
       "types": "./dist/node.d.ts",
       "import": "./dist/node.js"
+    },
+    "./wide": {
+      "types": "./dist/wide.d.ts",
+      "import": "./dist/wide.js"
     }
   },
   "scripts": {

@@ -27,6 +27,7 @@ Until a release is on npm, install from GitHub: `pnpm add github:joelhooks/alche
 | `alchemy-analytics/ingest` | `withIngestRoute`, `ingestEvents`, `IngestBatchSchema`, the ingest limits                                                                                                                                      |
 | `alchemy-analytics/node`   | `NodeEventSink`, `nodeEventSink`, the buffer defaults                                                                                                                                                          |
 | `alchemy-analytics/memory` | `memoryEventsLayer`, `EventSinkMemory` for tests                                                                                                                                                               |
+| `alchemy-analytics/wide`   | `wideEvent`, `wideLayer`, the field kinds, `refOf`, `refsOf`                                                                                                                                                   |
 
 ## Worker: one layer, one line
 
@@ -189,9 +190,67 @@ const decode = fromRawEvent(SignupEvent); // RawEvent -> SignupEvent when readin
 
 The body schema's encoded form must be JSON. A property test round-trips a generated extended event through the base event and the ingest wire.
 
+## Wide events: one row per unit of work
+
+Request capture records visits. A wide event records work: a tool call, a permission check, a delivery. Each unit writes one row that says what ran, who asked, what was decided and how it ended.
+
+```ts
+import { flag, label, wideEvent, wideLayer } from "alchemy-analytics/wide";
+import { Effect, Redacted } from "effect";
+
+// Declare each event once, with every label it may use.
+const toolCall = wideEvent({
+  name: "hub.tool",
+  operations: ["tools/call"],
+  roles: ["creator", "staff"],
+  denyReasons: ["missing-permission"],
+  errorTags: ["UpstreamDown"],
+  fields: { toolName: label(["summary", "orders"]) },
+  steps: { names: ["orders"], fields: { cached: flag } },
+});
+
+const answer = toolCall.observe(
+  "tools/call",
+  Effect.gen(function* () {
+    yield* toolCall.note({
+      actorRef: accountId,
+      role: "creator",
+      toolName: "summary",
+      verified: true,
+    });
+
+    return yield* toolCall.step("orders", readOrders, { cached: false });
+  }),
+);
+
+// Provide this once. Without it, `observe` only runs the work.
+const events = wideLayer({
+  keys: { current: { secret: Redacted.make(process.env.REF_KEY ?? ""), version: 1 } },
+  release: process.env.GIT_SHA ?? "unknown",
+  service: "hub",
+  tenant: "acme",
+}); // needs an EventSink
+```
+
+**What it promises**
+
+- The work's answer or failure comes back unchanged, whatever happens to the event.
+- Writing takes at most `handoffDeadline`, 1 second by default. Pass `runInBackground` to send after the response.
+- An event is written on success, refusal, failure, crash and interruption. A host that kills the process first leaves none, so this is not an audit log.
+
+**What it keeps out**
+
+There is no field kind for free text. `label` takes a list written in code, and anything else becomes `unlisted`. `count`, `millis`, `measure`, `time` and `flag` are bounded. `ref` and `personRef` store a keyed hash, never the identifier. A value that doesn't fit is left out and counted in `dropped`.
+
+A `personRef` is recorded only when `verified` is `true`. Error messages are never read, in the row, the span or the log.
+
+**Refs and keys**
+
+A ref looks like `r2_` and 32 hex digits; the number is the key's version. To rotate, give the new key the next version and move the old one to `previous`. `refsOf` returns a value's ref under every key you still hold, which is what finding or erasing a person needs. `toolCall.personFields` lists the fields to look in.
+
 ## Queries
 
-[`docs/queries.md`](docs/queries.md) has Basin SQL for traffic by path, 5xx by path and release, discovery traffic, and latency percentiles.
+[`docs/queries.md`](docs/queries.md) has Basin SQL for traffic by path, 5xx by path and release, discovery traffic, latency percentiles and wide events.
 
 ## Privacy guarantees
 
