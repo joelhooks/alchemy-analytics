@@ -1,0 +1,36 @@
+# Erase events
+
+Deletes rows from a Basin table: one person's, a departing customer's, or single messages. It isn't part of the npm package.
+
+The event is JSON text in one column, so Iceberg can't filter on what's inside. This reads the rows, picks them in Python and deletes them by their exact text. Iceberg then rewrites the files that held them.
+
+```sh
+export BASIN_CATALOG_URI=... BASIN_WAREHOUSE=... BASIN_CATALOG_TOKEN=...
+
+# Count one person's rows. Get the refs from `refsOf` and the fields from `personFields`.
+uv run --locked erase.py --tenant t_8f3k --ref r1_... --ref r2_... --field actorRef
+
+# Really delete them.
+uv run --locked erase.py --tenant t_8f3k --ref r1_... --ref r2_... --field actorRef --delete
+```
+
+- **It only counts unless you add `--delete`.**
+- **A tenant with no refs means every wide event that tenant has.**
+- **Run it again until it finds nothing.** One pass deletes what it can see. The collector takes events up to a day old, so run it again a day later too.
+- **It lets other writers carry on.** The first delete sets the table's `write.delete.isolation-level` to `snapshot`. If compaction gets in first, it starts over.
+
+## Deleted isn't erased yet
+
+The old files still hold the rows until their snapshots expire. Turn on snapshot expiry, and don't tell anyone their data is gone until you've checked the files. Iceberg's index files may also keep a short sample of a removed row, 16 characters with PyIceberg.
+
+When a customer leaves:
+
+1. Stop their credential.
+2. Delete their rows, and again a day later.
+3. Wait for the old files to go, and check.
+4. Destroy their ref keys last. You need the keys to find a person's rows.
+5. Never give their tenant id to anyone else.
+
+## Check it
+
+`uv run --locked proof.py 40` runs the job on 40 random histories of a local table. It checks that exactly the right rows go, that repeats and neighbours stay, that a second pass finds nothing, that late rows are caught, and that another writer doesn't stop it.

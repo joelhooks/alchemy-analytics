@@ -8,3 +8,5 @@ dist/
 .pi/
 .brain/
 BRAIN.md
+__pycache__/
+.venv/

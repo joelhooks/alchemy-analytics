@@ -1,0 +1,174 @@
+"""Prove `erase.py` on a local Iceberg table, over random histories. No network."""
+import datetime as dt
+import glob
+import json
+import os
+import random
+import shutil
+import sys
+import tempfile
+import warnings
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+warnings.filterwarnings("ignore")
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+from pyiceberg.catalog.sql import SqlCatalog
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.transforms import DayTransform
+from pyiceberg.types import NestedField, StringType, TimestampType
+
+import erase as job
+
+ROOT = tempfile.mkdtemp(prefix="erase-proof-")
+SCHEMA = Schema(NestedField(1, "__ingest_ts", TimestampType(), required=True), NestedField(2, "value", StringType(), required=True))
+ARROW = pa.schema([pa.field("__ingest_ts", pa.timestamp("us"), nullable=False), pa.field("value", pa.string(), nullable=False)])
+PEOPLE = {name: [f"r{v}_{digit * 32}" for v in (1, 2)] for name, digit in (("ann", "a"), ("bob", "b"))}
+TENANTS = ["acme", "acme2", "other"]
+
+
+def event(rng, i):
+    if rng.random() < 0.15:
+        return json.dumps({"messageId": f"v{i}", "body": {"type": "request", "path": "/", "tenant": rng.choice(TENANTS)}})
+    body = {"type": "wide", "tenant": rng.choice(TENANTS), "n": rng.randrange(5)}
+    for field in ("actorRef", "ownerRef", "threadRef"):
+        if rng.random() < 0.6:
+            body[field] = rng.choice(PEOPLE[rng.choice(list(PEOPLE))])
+    # A few messages repeat, as a retried send would.
+    return json.dumps({"messageId": f"m{rng.randrange(i + 1)}", "body": body})
+
+
+def on_disk(table_dir):
+    """Every value in every data file, whether or not the table still points at it."""
+    found = set()
+    for path in glob.glob(f"{table_dir}/**/*.parquet", recursive=True):
+        found.update(pq.read_table(path, columns=["value"]).column("value").to_pylist())
+    return found
+
+
+def expected_gone(value, tenant, refs, fields):
+    """An independent reading of the rule, written without the job's code."""
+    body = json.loads(value)["body"]
+    if body["type"] != "wide" or body["tenant"] != tenant:
+        return False
+    return refs is None or bool({body.get(f) for f in fields} & set(refs))
+
+
+catalog = SqlCatalog("local", uri=f"sqlite:///{ROOT}/catalog.db", warehouse=f"file://{ROOT}/warehouse")
+catalog.create_namespace("default")
+seeds = int(sys.argv[1]) if len(sys.argv) > 1 else 25
+stats = {"rows": 0, "erased": 0, "still in old files": 0, "after expiry": 0}
+
+for seed in range(seeds):
+    rng = random.Random(seed)
+    name = f"default.events_{seed}"
+    table = catalog.create_table(name, SCHEMA, partition_spec=PartitionSpec(PartitionField(1, 1000, DayTransform(), "day")),
+                                 properties={"write.delete.mode": "copy-on-write"})
+    n = 0
+    for _ in range(rng.randrange(1, 6)):
+        batch = [event(rng, n + k) for k in range(rng.randrange(1, 40))]
+        n += len(batch)
+        stamps = [dt.datetime(2026, 1, 1) + dt.timedelta(hours=rng.randrange(72)) for _ in batch]
+        table.append(pa.table({"__ingest_ts": stamps, "value": batch}, schema=ARROW))
+    before = job.rows_of(table)
+    if seed % 3 == 0:
+        target, rule = job.Target("acme"), ("acme", None, ())
+    else:
+        refs = PEOPLE["ann"]
+        target = job.Target("acme", frozenset(refs), frozenset({"actorRef", "ownerRef"}))
+        rule = ("acme", refs, ("actorRef", "ownerRef"))
+    gone = {v for v in before if expected_gone(v, *rule)}
+
+    assert job.erase(table, target, dry_run=True) == len(gone)
+    assert job.rows_of(table) == before, "a dry run changed the table"
+    assert job.erase(table, target, dry_run=False) == len(gone)
+    assert job.rows_of(table) == [v for v in before if v not in gone], "the wrong rows went, or a repeat was lost"
+    assert job.erase(table, target, dry_run=False) == 0, "a second run found more"
+
+    data = f"{ROOT}/warehouse/default/events_{seed}"
+    data = data if os.path.isdir(data) else glob.glob(f"{ROOT}/warehouse/**/events_{seed}", recursive=True)[0]
+    lingering = on_disk(data) & gone
+    assert lingering == gone, "expected the old files to still hold every erased row"
+
+    # What Cloudflare's snapshot expiry does: keep the newest snapshot, drop files nothing points at.
+    table.refresh()
+    current = {task.file.file_path.removeprefix("file://") for task in table.scan().plan_files()}
+    for path in glob.glob(f"{data}/**/*.parquet", recursive=True):
+        if path not in current:
+            os.remove(path)
+    assert not (on_disk(data) & gone), "an erased row outlived expiry"
+    assert job.rows_of(table) == [v for v in before if v not in gone]
+
+    stats["rows"] += len(before)
+    stats["erased"] += len(gone)
+    stats["still in old files"] += len(lingering)
+
+# A write that collides: another writer commits after the job has looked and before it deletes.
+table = catalog.create_table("default.busy", SCHEMA, properties={"write.delete.mode": "copy-on-write"})
+mine = json.dumps({"messageId": "0199a3b2-6f1e-7c3d-8a4b-000000000001", "body": {"type": "wide", "tenant": "acme"}})
+late = json.dumps({"messageId": "0199a3b2-6f1e-7c3d-8a4b-000000000002", "body": {"type": "wide", "tenant": "acme"}})
+keep = json.dumps({"messageId": "0199a3b2-6f1e-7c3d-8a4b-000000000003", "body": {"type": "request"}})
+row = lambda value: pa.table({"__ingest_ts": [dt.datetime(2026, 1, 1)], "value": [value]}, schema=ARROW)
+table.append(row(mine))
+real, writes, looks = job.matching, [late, keep], []
+
+
+def busy(one, target):
+    found = real(one, target)
+    looks.append(len(found))
+    if writes:
+        catalog.load_table("default.busy").append(row(writes.pop(0)))
+    return found
+
+
+job.matching = busy
+passes = []
+while not passes or passes[-1]:
+    passes.append(job.erase(table, job.Target("acme"), dry_run=False))
+assert sum(passes) == 2, f"the late row was missed: {passes}"
+assert len(looks) == len(passes), "a new row was treated as a clash"
+job.matching = real
+table.refresh()
+assert job.rows_of(table) == [keep], "a collision lost or kept the wrong row"
+ids = frozenset({"0199a3b2-6f1e-7c3d-8a4b-000000000003"})
+assert job.erase(table, job.Messages(ids), dry_run=False) == 1
+assert job.rows_of(table) == []
+
+# Compaction rewrites the files after the job has looked. The delete must be refused, then redone.
+table.append(row(mine))
+table.append(row(keep))
+compactions = [1, 1]
+
+
+def compacted(one, target):
+    found = real(one, target)
+    if compactions and found:
+        compactions.pop()
+        other = catalog.load_table("default.busy")
+        other.overwrite(other.scan().to_arrow().cast(ARROW))
+    return found
+
+
+job.matching = compacted
+assert job.erase(table, job.Target("acme"), dry_run=False) == 1, "compaction hid a row"
+job.matching = real
+table.refresh()
+assert not compactions and job.rows_of(table) == [keep], "a clash with compaction lost or kept the wrong row"
+
+for bad in (lambda: job.Messages(frozenset()), lambda: job.Messages(frozenset({"%"}))):
+    try:
+        bad()
+    except ValueError:
+        continue
+    raise AssertionError("accepted a bad message id")
+
+for bad in (dict(tenant=""), dict(tenant="Acme"), dict(tenant="acme", refs=frozenset({"account-1"}), fields=frozenset({"actorRef"})), dict(tenant="acme", refs=frozenset(PEOPLE["ann"]))):
+    try:
+        job.Target(**bad)
+    except ValueError:
+        continue
+    raise AssertionError(f"accepted {bad}")
+print(f"{seeds} histories passed:", stats)
+shutil.rmtree(ROOT)
