@@ -12,7 +12,7 @@ import { EventSink, EventSinkError } from "../src/index.js";
 import type { RawEvent } from "../src/index.js";
 import { describeFailure } from "../src/describe-failure.js";
 import { ingestEvents } from "../src/ingest.js";
-import { WIDE_COLLECTOR_PATH, withWideCollector } from "../src/wide-collector.js";
+import { CheckUnavailable, WIDE_COLLECTOR_PATH, withWideCollector } from "../src/wide-collector.js";
 import type { Accepted, WideCollectorOptions } from "../src/wide-collector.js";
 import { count, label, personRef, wideEvent, wideLayer, wideSenderWith } from "../src/wide.js";
 
@@ -30,6 +30,8 @@ const tools = wideEvent({
 });
 
 const PRIVATE = "someone@example.com said hello";
+
+const writes = { events: ["test.tool"], services: ["hub"] };
 
 const wideRow = (changes: {
   readonly body?: Readonly<Record<string, unknown>>;
@@ -73,9 +75,10 @@ const collector = (overrides: Partial<WideCollectorOptions> = {}) => {
           }),
     admit: () => Effect.succeed(true),
     credentials: [
-      { secrets: [secretOf("acme"), secretOf("acme-next")], tenant: "acme" },
+      { secrets: [secretOf("acme"), secretOf("acme-next")], tenant: "acme", ...writes },
       {
         owns: (tenant) => Effect.succeed(["one", "two"].includes(tenant)),
+        ...writes,
         secrets: [secretOf("product")],
       },
     ],
@@ -478,6 +481,40 @@ describe("one customer cannot write as another", () => {
       }).pipe(atNow),
   );
 
+  it.effect("a credential writes only its own events, as its own services", () =>
+    Effect.gen(function* scoped() {
+      const other = wideEvent({ name: "test.other", operations: ["tools/call"] });
+      const target = collector({ events: [tools, other] });
+
+      expect(yield* target.post([wideRow({ body: { service: "billing" } })])).toBe(403);
+      expect(yield* target.post([wideRow({ body: { event: "test.other" } })])).toBe(403);
+      expect(
+        yield* target.post([wideRow({}), wideRow({ body: { service: "billing" }, id: 2 })]),
+      ).toBe(403);
+      expect(target.landed).toHaveLength(0);
+      expect(yield* target.post([wideRow({})])).toBe(202);
+    }).pipe(atNow),
+  );
+
+  it.effect("a check that fails is worth another try, and is never a refusal", () =>
+    Effect.gen(function* unsure() {
+      const broken = Effect.fail(new CheckUnavailable({ cause: new TypeError(PRIVATE) }));
+
+      const lookup = collector({
+        credentials: [{ owns: () => broken, secrets: [secretOf("product")], ...writes }],
+      });
+      const limit = collector({ admit: () => broken });
+
+      expect(yield* lookup.post([wideRow({})], secretOf("product"))).toBe(503);
+      expect(yield* limit.post([wideRow({})])).toBe(503);
+      expect([...lookup.landed, ...limit.landed]).toHaveLength(0);
+      expect([...lookup.lines, ...limit.lines].join("\n")).toContain(
+        "CheckUnavailable < TypeError",
+      );
+      expect([...lookup.lines, ...limit.lines].join("\n")).not.toContain("someone@example.com");
+    }).pipe(atNow),
+  );
+
   it.effect("a batch holds one tenant, and a shared secret proves nobody", () =>
     Effect.gen(function* mixed() {
       const target = collector();
@@ -491,14 +528,17 @@ describe("one customer cannot write as another", () => {
 
       const shared = collector({
         credentials: [
-          { secrets: [secretOf("same")], tenant: "acme" },
-          { secrets: [secretOf("same")], tenant: "other" },
+          { secrets: [secretOf("same")], tenant: "acme", ...writes },
+          { secrets: [secretOf("same")], tenant: "other", ...writes },
         ],
       });
 
       expect(yield* shared.post([wideRow({})], secretOf("same"))).toBe(401);
+      expect(shared.lines.join("\n")).toContain("credentials 1 and 2");
 
-      const empty = collector({ credentials: [{ secrets: [Redacted.make("")], tenant: "acme" }] });
+      const empty = collector({
+        credentials: [{ secrets: [Redacted.make("")], tenant: "acme", ...writes }],
+      });
 
       expect(yield* empty.post([wideRow({})], Redacted.make(""))).toBe(401);
       expect([...target.landed, ...shared.landed, ...empty.landed]).toHaveLength(0);

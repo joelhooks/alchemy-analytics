@@ -28,7 +28,7 @@ Until a release is on npm, install from GitHub: `pnpm add github:joelhooks/alche
 | `alchemy-analytics/node`           | `NodeEventSink`, `nodeEventSink`, the buffer defaults                                                                                                                                                          |
 | `alchemy-analytics/memory`         | `memoryEventsLayer`, `EventSinkMemory` for tests                                                                                                                                                               |
 | `alchemy-analytics/wide`           | `wideEvent`, `wideLayer`, the field kinds, `refOf`, `refsOf`, `wideSender`                                                                                                                                     |
-| `alchemy-analytics/wide-collector` | `withWideCollector`                                                                                                                                                                                            |
+| `alchemy-analytics/wide-collector` | `withWideCollector`, `CheckUnavailable`                                                                                                                                                                        |
 
 ## Worker: one layer, one line
 
@@ -229,7 +229,7 @@ const events = wideLayer({
   keys: { current: { secret: Redacted.make(process.env.REF_KEY ?? ""), version: 1 } },
   release: process.env.GIT_SHA ?? "unknown",
   service: "hub",
-  tenant: "acme",
+  tenant: "t_8f3k", // an opaque id, never a customer's name
 }); // needs an EventSink
 ```
 
@@ -244,6 +244,10 @@ const events = wideLayer({
 There is no field kind for free text. `label` takes a list written in code, and anything else becomes `unlisted`. `count` stops at a million, `millis` at one day and `time` runs from 2000 to 2100, because a phone number or an account number is a number too. `measure` takes your own range. `flag` is true or false. `ref` and `personRef` store a keyed hash, never the identifier. A value that doesn't fit is left out and counted in `dropped`.
 
 A `personRef`, a `clientRef` and a trace id that came from the caller are recorded only when `verified` is `true`. Error messages are never read, in the row, the span or the log. People are left off spans, where an erase can't reach; the trace id joins the two.
+
+**One layer for each customer**
+
+`wideLayer` belongs to one tenant. An app that serves many customers builds a layer for each, and takes the tenant and its ref keys from one lookup on the signed-in session, so the two can't come apart. A single shared layer files everybody's work under one customer.
 
 **Refs and keys**
 
@@ -274,8 +278,13 @@ const fetch = withWideCollector({
   accepted: (counts) => addToCounter(counts),
   admit: (tenant, events) => allowance(tenant, events),
   credentials: [
-    { secrets: [customerSecret], tenant: "t_8f3k" },
-    { owns: (tenant) => isOurCustomer(tenant), secrets: [productSecret] },
+    { events: ["hub.tool"], secrets: [customerSecret], services: ["hub"], tenant: "t_8f3k" },
+    {
+      events: ["hub.tool"],
+      owns: (tenant) => findCustomer(tenant),
+      secrets: [productSecret],
+      services: ["hub"],
+    },
   ],
   events: [toolCall],
 })(app).pipe(Effect.provideContext(basin));
@@ -283,6 +292,8 @@ const fetch = withWideCollector({
 
 - **`202` means kept.** It is sent only after the stream confirms the rows.
 - **Who may write for whom.** A customer's secret writes for that customer only. A product's secret writes for the customers it owns; the product takes the tenant from the caller it has just authenticated, never from the request.
+- **A credential also lists its events and services.** Without that, a customer could write rows that look like your own record of them.
+- **`owns` and `admit` may fail.** Do a real lookup, and turn a database error into `CheckUnavailable`. The collector answers `503` and the app tries again. A `false` is final, and those events are gone.
 - **Two secrets can work at once,** so you can replace one without losing events. A secret listed for two callers is refused.
 - **`accepted`** counts rows per tenant and hour. Keep it outside the table. It counts repeats, so compare it with `landed + repeats` from the hourly query, not with `landed`.
 - **`admit`** is your limit per tenant.
