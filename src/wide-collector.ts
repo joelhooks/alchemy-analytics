@@ -23,16 +23,29 @@ import type { WideBody } from "./wide-event.js";
 
 export const WIDE_COLLECTOR_PATH = "/_analytics/wide";
 
+/** What `owns` and `admit` fail with when they can't tell, such as when a database is down. */
+export class CheckUnavailable extends Schema.TaggedError<CheckUnavailable>()("CheckUnavailable", {
+  cause: Schema.Defect(),
+}) {}
+
 /**
  * Who a secret belongs to. A customer's own secret names the customer. A product's secret sends for
  * all its customers, so the product says which one, from the caller it has just authenticated, and
- * `owns` confirms that customer is the product's.
+ * `owns` looks up that the customer is the product's. If the lookup fails, let it fail: `false` is final,
+ * and the app would drop the events.
  */
 export type WideCredential = {
+  /** The events it may write, by name. Otherwise a customer could write rows that look like yours. */
+  readonly events: readonly string[];
   /** Two secrets may work at once, so one can be replaced without losing events. */
   readonly secrets: readonly Redacted.Redacted[];
+  /** The services it may write as. */
+  readonly services: readonly string[];
 } & (
-  | { readonly owns: (tenant: string) => Effect.Effect<boolean>; readonly tenant?: never }
+  | {
+      readonly owns: (tenant: string) => Effect.Effect<boolean, CheckUnavailable>;
+      readonly tenant?: never;
+    }
   | { readonly owns?: never; readonly tenant: string }
 );
 
@@ -46,8 +59,8 @@ export interface Accepted {
 export interface WideCollectorOptions extends BatchLimits {
   /** Counts what the stream confirmed, somewhere other than the table, so loss can be seen. */
   readonly accepted: (counts: readonly Accepted[]) => Effect.Effect<void>;
-  /** Whether this tenant may write this many more events now. */
-  readonly admit: (tenant: string, events: number) => Effect.Effect<boolean>;
+  /** Whether this tenant may write this many more events now. If it can't tell, let it fail. */
+  readonly admit: (tenant: string, events: number) => Effect.Effect<boolean, CheckUnavailable>;
   readonly credentials: readonly WideCredential[];
   /** Every event this collector takes. Any other is refused. */
   readonly events: readonly WideBody[];
@@ -84,7 +97,14 @@ const credentialFor = Effect.fnUntraced(function* credentialFor(
     ),
   );
 
-  // A secret that belongs to two callers proves neither.
+  if (matches.length > 1) {
+    const positions = matches.map((match) => String(credentials.indexOf(match) + 1)).join(" and ");
+
+    yield* Effect.logWarning(
+      `wide collector refused a secret that belongs to credentials ${positions}. A secret listed for two callers proves neither. Fix: give each its own.`,
+    );
+  }
+
   return matches.length === 1 ? Option.fromUndefinedOr(matches[0]) : Option.none();
 });
 
@@ -116,13 +136,23 @@ const checkEvent = (contracts: ReadonlyMap<string, WideBody>, now: number) =>
       v: 1,
     });
 
-    return { event, tenant: body.tenant };
+    return { event, name: body.event, service: body.service, tenant: body.tenant };
   });
 
 const mayWrite = (credential: WideCredential, tenant: string) =>
   credential.owns === undefined
     ? Effect.succeed(credential.tenant === tenant)
     : credential.owns(tenant);
+
+/** A check that couldn't be made is not a no. The app tries a 503 again, and never a 403. */
+const answered = (what: string, check: Effect.Effect<boolean, CheckUnavailable>) =>
+  check.pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning(`wide collector could not check ${what}: ${describeFailure(cause)}`).pipe(
+        Effect.andThen(reject(503, "try again")),
+      ),
+    ),
+  );
 
 const countsOf = (tenant: string, events: readonly RawEvent[]): readonly Accepted[] => {
   const hours = new Map<string, number>();
@@ -183,11 +213,21 @@ export const collectWideEvents = (options: WideCollectorOptions) => {
       return yield* reject(400, "a batch holds one tenant");
     }
 
-    if (!(yield* mayWrite(credential.value, tenant))) {
+    const { events: mayWriteEvents, services } = credential.value;
+
+    if (
+      checked.some(
+        ({ name, service }) => !mayWriteEvents.includes(name) || !services.includes(service),
+      )
+    ) {
+      return yield* reject(403, "not this credential's service or event");
+    }
+
+    if (!(yield* answered("a tenant", mayWrite(credential.value, tenant)))) {
       return yield* reject(403, "not this credential's tenant");
     }
 
-    if (!(yield* options.admit(tenant, checked.length))) {
+    if (!(yield* answered("a limit", options.admit(tenant, checked.length)))) {
       return yield* reject(429, "too many events for now");
     }
 

@@ -521,7 +521,7 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
             Effect.sync(() => {
               for (const [name, value] of Object.entries(row)) {
                 // An erase can't reach the trace store. The trace id already joins the two.
-                if (name !== "steps" && Option.isNone(personKindOf(name))) {
+                if (name !== "steps" && !needsProof(name)) {
                   span.attribute(`wide.${name}`, value);
                 }
               }

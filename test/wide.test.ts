@@ -322,7 +322,9 @@ describe("a wide event keeps private values out", () => {
 
         const onSpan = [...(run.spans[0]?.attributes.keys() ?? [])];
         expect(onSpan).toContain("wide.threadRef");
-        expect(onSpan.filter((name) => /actorRef|ownerRef/u.test(name))).toStrictEqual([]);
+        expect(onSpan.filter((name) => /actorRef|clientRef|ownerRef/u.test(name))).toStrictEqual(
+          [],
+        );
         expect(at(body, "actorRef") !== undefined).toBe(isProven);
         expect(at(body, "ownerRef") !== undefined).toBe(isProven);
         expect(at(body, "clientRef") !== undefined).toBe(isProven);
