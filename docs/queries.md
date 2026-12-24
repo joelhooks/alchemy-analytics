@@ -88,7 +88,7 @@ The queries above use Cloudflare's documented JSON and aggregate functions. They
 
 Rows written through `alchemy-analytics/wide`. Replace `acme`, the time window and the example values. These were run on Basin's live engine on 2026-12-24, over made-up rows.
 
-Bound `__ingest_ts` as well as `receivedAt`. The first lets the engine skip files: for one day of a 3-million-row table it read 7 MB instead of 192 MB, for the same answer. Give it a day more than the events, since the collector takes rows up to a day old.
+Bound `__ingest_ts` as well as `receivedAt`. The first lets the engine skip files: for one day of a 3-million-row table it read 7 MB instead of 192 MB, for the same answer. Start it 5 minutes before the events and end it a day after, since the collector takes rows stamped up to 5 minutes ahead and up to a day old.
 
 Always filter by tenant, and return it. When several customers share a table, check it again on every row that comes back.
 
@@ -106,7 +106,7 @@ WITH wide AS (
   FROM default.events_raw
   WHERE json_get_str(value, 'body', 'type') = 'wide'
     AND json_get_str(value, 'body', 'tenant') = 'acme'
-    AND __ingest_ts >= '2026-01-01T00:00:00Z'
+    AND __ingest_ts >= '2025-12-31T23:55:00Z'
     AND __ingest_ts < '2026-01-03T00:00:00Z'
     AND json_get_str(value, 'server', 'receivedAt') >= '2026-01-01T00:00:00.000Z'
     AND json_get_str(value, 'server', 'receivedAt') < '2026-01-02T00:00:00.000Z'
@@ -135,7 +135,7 @@ WITH wide AS (
   FROM default.events_raw
   WHERE json_get_str(value, 'body', 'type') = 'wide'
     AND json_get_str(value, 'body', 'tenant') = 'acme'
-    AND __ingest_ts >= '2026-01-01T00:00:00Z'
+    AND __ingest_ts >= '2025-12-31T23:55:00Z'
     AND __ingest_ts < '2026-01-03T00:00:00Z'
     AND json_get_str(value, 'server', 'receivedAt') >= '2026-01-01T00:00:00.000Z'
     AND json_get_str(value, 'server', 'receivedAt') < '2026-01-02T00:00:00.000Z'
@@ -169,7 +169,7 @@ WITH wide AS (
   FROM default.events_raw
   WHERE json_get_str(value, 'body', 'type') = 'wide'
     AND json_get_str(value, 'body', 'tenant') = 'acme'
-    AND __ingest_ts >= '2026-01-01T00:00:00Z'
+    AND __ingest_ts >= '2025-12-31T23:55:00Z'
     AND __ingest_ts < '2026-01-03T00:00:00Z'
     AND json_get_str(value, 'server', 'receivedAt') >= '2026-01-01T00:00:00.000Z'
     AND json_get_str(value, 'server', 'receivedAt') < '2026-01-02T00:00:00.000Z'
@@ -194,7 +194,7 @@ WITH wide AS (
   FROM default.events_raw
   WHERE json_get_str(value, 'body', 'type') = 'wide'
     AND json_get_str(value, 'body', 'tenant') = 'acme'
-    AND __ingest_ts >= '2026-01-01T00:00:00Z'
+    AND __ingest_ts >= '2025-12-31T23:55:00Z'
     AND __ingest_ts < '2026-01-03T00:00:00Z'
     AND json_get_str(value, 'server', 'receivedAt') >= '2026-01-01T00:00:00.000Z'
     AND json_get_str(value, 'server', 'receivedAt') < '2026-01-02T00:00:00.000Z'
@@ -219,7 +219,7 @@ SELECT json_get_str(value, 'body', 'tenant') AS tenant,
 FROM default.events_raw
 WHERE json_get_str(value, 'body', 'type') = 'wide'
   AND json_get_str(value, 'body', 'tenant') = 'acme'
-  AND __ingest_ts >= '2026-01-01T00:00:00Z'
+  AND __ingest_ts >= '2025-12-31T23:55:00Z'
   AND __ingest_ts < '2026-01-03T00:00:00Z'
   AND json_get_str(value, 'server', 'receivedAt') >= '2026-01-01T00:00:00.000Z'
   AND json_get_str(value, 'server', 'receivedAt') < '2026-01-02T00:00:00.000Z'
