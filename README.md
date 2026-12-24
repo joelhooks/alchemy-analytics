@@ -242,7 +242,7 @@ const events = wideLayer({
 
 There is no field kind for free text. `label` takes a list written in code, and anything else becomes `unlisted`. `count`, `millis`, `measure`, `time` and `flag` are bounded. `ref` and `personRef` store a keyed hash, never the identifier. A value that doesn't fit is left out and counted in `dropped`.
 
-A `personRef` is recorded only when `verified` is `true`. Error messages are never read, in the row, the span or the log.
+A `personRef`, a `clientRef` and a trace id that came from the caller are recorded only when `verified` is `true`. Error messages are never read, in the row, the span or the log.
 
 **Refs and keys**
 

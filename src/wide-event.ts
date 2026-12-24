@@ -43,6 +43,7 @@ export interface WideOrigin {
   /** A git sha, a version or a deployment UUID. Anything else is kept as `unknown`. */
   readonly release: string;
   readonly service: string;
+  /** An opaque id for the customer, never their name. */
   readonly tenant: string;
 }
 
@@ -258,6 +259,10 @@ const storeAll = Effect.fnUntraced(function* storeAll(fields: Fields, facts: Fac
 const sinceStart = (started: number, now: number) =>
   Math.min(Math.max(0, now - started), MAX_DURATION_MS);
 
+/** Whether this trace began in another process, so its id came from there. */
+const startedOutside = (span: Tracer.AnySpan): boolean =>
+  span._tag === "ExternalSpan" || Option.exists(span.parent, startedOutside);
+
 const idIf = (pattern: RegExp, id: string) => (pattern.test(id) ? id : undefined);
 
 const decodeRawEvent = Schema.decodeUnknownEffect(RawEventSchema);
@@ -362,10 +367,11 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
       onSome: (errorTag) => ({ errorTag, ...noted }),
     });
 
-    // An unproven name is only a claim, so no person is recorded for it.
+    // An unproven name is only a claim, so neither a person nor a client is recorded for it.
     const facts = Object.fromEntries(
       Object.entries(all).filter(
-        ([name]) => all.verified === true || Option.isNone(personKindOf(name)),
+        ([name]) =>
+          all.verified === true || (name !== "clientRef" && Option.isNone(personKindOf(name))),
       ),
     );
 
@@ -393,7 +399,9 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
         spanId: idIf(SPAN_ID, span.spanId),
         steps: storedSteps.length === 0 ? undefined : storedSteps.map((step) => step.kept),
         stepsDropped: steps.length > MAX_STEPS ? steps.length - MAX_STEPS : undefined,
-        traceId: idIf(TRACE_ID, span.traceId),
+        // A caller can choose the trace id it sends, and an account id fits the pattern.
+        traceId:
+          all.verified === true || !startedOutside(span) ? idIf(TRACE_ID, span.traceId) : undefined,
       }),
       durationMs,
       event: options.name,

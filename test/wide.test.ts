@@ -268,6 +268,7 @@ describe("a wide event keeps private values out", () => {
             "tools/call",
             tools.note({
               actorRef: "user-1",
+              clientRef: "app-1",
               ownerRef: "user-2",
               threadRef: "thread-1",
               ...(verified === "unsaid" ? {} : { verified }),
@@ -282,11 +283,32 @@ describe("a wide event keeps private values out", () => {
         expect(body).toHaveProperty("threadRef", yield* refOf(scope, "thread", "thread-1"));
         expect(at(body, "actorRef") !== undefined).toBe(isProven);
         expect(at(body, "ownerRef") !== undefined).toBe(isProven);
+        expect(at(body, "clientRef") !== undefined).toBe(isProven);
 
         if (isProven) {
           expect(body).toHaveProperty("ownerRef", yield* refOf(scope, "actor", "user-2"));
         }
       }),
+  );
+
+  it.effect.prop(
+    "a trace id chosen by the caller is kept only once they are verified",
+    { verified: Arbitrary.schema(Schema.Boolean) },
+    ({ verified }) =>
+      Effect.gen(function* callersTrace() {
+        const run = recording();
+        const traceId = PRIVATE[5].replaceAll("-", "");
+        const caller = Tracer.externalSpan({ spanId: "00f067aa0ba902b7", traceId });
+
+        yield* run.run(
+          tools
+            .observe("tools/call", tools.note({ verified }))
+            .pipe(Effect.withSpan("GET /mcp", { parent: caller })),
+        );
+
+        expect(at(run.bodies()[0], "traceId")).toBe(verified ? traceId : undefined);
+      }),
+    { arbitrary: { runs: 10 } },
   );
 
   it("an erase can find every field that points at a person", () => {
