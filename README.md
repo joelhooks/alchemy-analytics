@@ -11,7 +11,7 @@ Spoor is the trail an animal leaves behind. This is the package that was called 
 <details>
 <summary>Moving from <code>alchemy-analytics</code></summary>
 
-1. In `package.json`, change the dependency's name to `@rat-stack/spoor` and point it at a new commit. The GitHub address stays the same. Change the name in your imports too; the paths after it are the same.
+1. In `package.json`, change the dependency's name to `@rat-stack/spoor` and point it at a new commit. The GitHub address stays the same. Update the `allowBuilds` line below to match. Change the name in your imports too; the paths after it are the same.
 2. Change `Basin({ id })` to `Spoor({ id })`. **Keep your `id`.** Your storage is named from it, so the same id keeps the same bucket and table.
 3. Read the deploy plan. It should replace and delete nothing. If it does, stop.
 
@@ -29,7 +29,12 @@ pnpm add alchemy@2.0.0-beta.87 @alchemy.run/cloudflare@2.0.0-beta.87
 
 Effect is a peer dependency, `~4.2.0`, so your app and this package share one runtime. Alchemy and `@alchemy.run/cloudflare` are optional peers. Only `@rat-stack/spoor/basin` imports them.
 
-**Spoor isn't on npm.** Install it from GitHub at a commit you've chosen, and import it as `@rat-stack/spoor`. The `prepare` script builds `dist`.
+**Spoor isn't on npm.** Install it from GitHub at a commit you've chosen, and import it as `@rat-stack/spoor`. The `prepare` script builds `dist`, and pnpm runs it only if your `pnpm-workspace.yaml` allows that exact commit. Change this line whenever you change the commit:
+
+```yaml
+allowBuilds:
+  "@rat-stack/spoor@https://codeload.github.com/joelhooks/alchemy-analytics/tar.gz/<commit>": true
+```
 
 ## Entry points
 
