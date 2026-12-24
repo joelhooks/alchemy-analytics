@@ -11,10 +11,12 @@ import json
 import os
 import re
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import pyarrow as pa
-from pyiceberg.exceptions import CommitFailedException, ValidationException
+from pyiceberg.exceptions import CommitFailedException, TooManyRequestsError, ValidationException
 from pyiceberg.expressions import In
 from pyiceberg.table import Table
 
@@ -24,6 +26,7 @@ MESSAGE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 FIELD = re.compile(r"[a-z][A-Za-z0-9]{0,63}")
 ISOLATION = "write.delete.isolation-level"
 ATTEMPTS = 6
+WAIT_SECONDS = 20
 
 
 @dataclass(frozen=True)
@@ -111,11 +114,22 @@ def never_seen(target: Target | Messages, seen: dict) -> list[str]:
     return [field for field in sorted(getattr(target, "fields", ())) if seen[f"with {field}"] == 0]
 
 
+def patiently(commit: Callable[[], None]) -> None:
+    """Runs one commit, and waits when Basin says the table has had too many. It allows about 26 in 80 seconds."""
+    for attempt in range(ATTEMPTS):
+        try:
+            commit()
+            return
+        except TooManyRequestsError:
+            if attempt == ATTEMPTS - 1:
+                raise
+            time.sleep(WAIT_SECONDS)
+
+
 def allow_other_writers(table: Table) -> None:
     """Lets a delete commit while new rows arrive. The default treats every new row as a clash."""
     if table.properties.get(ISOLATION) != "snapshot":
-        with table.transaction() as change:
-            change.set_properties({ISOLATION: "snapshot"})
+        patiently(lambda: table.transaction().set_properties({ISOLATION: "snapshot"}).commit_transaction())
 
 
 def erase(table: Table, target: Target | Messages, *, dry_run: bool) -> int:
@@ -135,7 +149,7 @@ def erase(table: Table, target: Target | Messages, *, dry_run: bool) -> int:
         if not values:
             return 0
         try:
-            table.delete(In("value", values))
+            patiently(lambda: table.delete(In("value", values)))
         except (CommitFailedException, ValidationException):
             continue
         return len(values)

@@ -17,6 +17,7 @@ warnings.filterwarnings("ignore")
 import pyarrow as pa
 import pyarrow.parquet as pq
 from pyiceberg.catalog.sql import SqlCatalog
+from pyiceberg.exceptions import TooManyRequestsError
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import DayTransform
@@ -165,6 +166,25 @@ for bad in (lambda: job.Messages(frozenset()), lambda: job.Messages(frozenset({"
     except ValueError:
         continue
     raise AssertionError("accepted a bad message id")
+
+# Basin refuses a commit when the table has had too many. The job waits and tries again.
+waits, refusals, plain = [], [1, 1], type(table).delete
+
+
+def refused(self, *arguments, **named):
+    if refusals:
+        refusals.pop()
+        raise TooManyRequestsError("too many commits to this table or view")
+    return plain(self, *arguments, **named)
+
+
+type(table).delete, job.time.sleep = refused, waits.append
+table.append(row(mine))
+assert job.erase(table, job.Target("acme", whole_tenant=True), dry_run=False) == 1
+assert waits == [job.WAIT_SECONDS] * 2, f"it did not wait: {waits}"
+type(table).delete = plain
+table.refresh()
+assert job.rows_of(table) == [keep]
 
 # What an operator can get wrong. Each of these once reported 0 rows, or a whole customer.
 table = catalog.create_table("default.mistakes", SCHEMA)
