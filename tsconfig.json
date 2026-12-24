@@ -23,6 +23,7 @@
           "effect/Arbitrary",
           "@effect/vitest",
           "effect/crypto/Digest",
+          "effect/http/Cookies",
           "effect/http/FetchHttpClient",
           "effect/http/HttpClient",
           "effect/http/HttpClientError",
