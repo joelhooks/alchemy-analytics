@@ -41,3 +41,13 @@ jobs:
       - run: pnpm test:effect ${{ matrix.effect }}
         env:
           VITEST_MAX_WORKERS: 4
+
+  erase-tool:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/erase
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx install uv==0.13.9
+      - run: uv run --locked proof.py 40
