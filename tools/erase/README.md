@@ -33,13 +33,34 @@ It takes every row in the table that arrived before then, of any kind and any cu
 
 ## Deleted isn't erased yet
 
-The old files still hold the rows until their snapshots expire. Turn on snapshot expiry. Cloudflare runs it with a token the catalog stores, so if that token expires, clean-up stops and nothing says so. Check that it still runs. Don't tell anyone their data is gone until you've checked the files. Iceberg's index files may also keep a short sample of a removed row, 16 characters with PyIceberg.
+The old files still hold the rows until their snapshots expire. Turn on snapshot expiry, and don't tell anyone their data is gone until you've checked the files.
+
+**Clean-up can stop without telling you.** Cloudflare runs it with a token the catalog stores. We expect it to stop if that token expires. Each table's `maintenance-configs` in Cloudflare's API has a `next_eligible_at`. It moves forward after a run, so check daily that it isn't stuck in the past.
+
+### What we measured
+
+On December 24, 2026 we ran this on a real Basin table: 10,058 made-up rows, 4,244 of them deleted while another writer added more. Expiry was set to 1 minute, keeping 1 snapshot.
+
+| Where a deleted row could be | Right after the delete | After Cloudflare's first clean-up |
+| --- | --- | --- |
+| The table itself | 0 | 0 |
+| Data files | all of them | 0 |
+| Older snapshots | all of them | 0 |
+| Data file footers | 32 | 0 |
+| Index files | 17 | 0 |
+
+- The delete finished at 17:17 UTC. Clean-up was scheduled for 18:11. The search at 18:03 found everything, and the one at 18:13 found nothing.
+- All 5,814 rows that should have stayed were there, unchanged.
+- The search decoded every file in the bucket, and found every deleted row on its first run, so a 0 means something.
+- **Old table descriptions stay.** Iceberg's `metadata.json` files still held a test value we had put in a table property. They never held a row. Don't put anything private in a table property.
+
+**So expect the expiry age plus about an hour.** That was one table and one clean-up run, so check the files each time before you promise anything.
 
 When a customer leaves:
 
 1. Stop their credential.
 2. Delete their rows, and again a day later.
-3. Wait for the old files to go, and check.
+3. Wait for the expiry age and the next clean-up, then check the files.
 4. Destroy their ref keys last. You need the keys to find a person's rows.
 5. Never give their tenant id to anyone else.
 
