@@ -35,12 +35,15 @@ It takes every row in the table that arrived before then, of any kind and any cu
 
 The old files still hold the rows until their snapshots expire. Turn on snapshot expiry, and don't tell anyone their data is gone until you've checked the files.
 
-**Set how many snapshots to keep to 1.** Cloudflare clears a snapshot only when it's older than your limit and it isn't one of the newest few. Set both yourself, because the defaults depend on how the catalog was set up. Cloudflare documents 30 days and the newest 5 for `wrangler`. One we made through Alchemy showed 7 days and the newest 100. On a quiet table, those can go back weeks and still hold the deleted rows. `Basin` leaves expiry alone, so declare the table with `icebergSink` and pass:
+**Set how many snapshots to keep to 1.** Cloudflare clears a snapshot only when it's older than your limit and it isn't one of the newest few. Set both yourself, because the defaults depend on how the catalog was set up. Cloudflare documents 30 days and the newest 5 for `wrangler`. One we made through Alchemy showed 7 days and the newest 100. On a quiet table, those can go back weeks and still hold the deleted rows. `Basin` leaves expiry alone unless you pass it:
 
 ```ts
-maintenance: {
-  snapshotExpiration: { maxSnapshotAge: "7d", minSnapshotsToKeep: 1, state: "enabled" },
-}
+Basin({
+  id: "app",
+  maintenance: {
+    snapshotExpiration: { maxSnapshotAge: "7d", minSnapshotsToKeep: 1, state: "enabled" },
+  },
+});
 ```
 
 **Clean-up can stop without telling you.** Cloudflare runs it with a token the catalog stores. We expect it to stop if that token expires. Each table's `maintenance-configs` in Cloudflare's API has a `next_eligible_at`. It moves forward after a run, so check daily that it isn't stuck in the past.

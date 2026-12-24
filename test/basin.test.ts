@@ -8,7 +8,7 @@ import { Effect, Layer, Predicate, Redacted, Schema } from "effect";
 import * as Arbitrary from "effect/Arbitrary";
 import { afterAll, vi } from "vitest";
 
-import { basinStream, icebergSink } from "../src/basin.js";
+import { Basin, basinStream, icebergSink } from "../src/basin.js";
 
 const WIDE = "fake-sink-token";
 
@@ -73,4 +73,55 @@ it.effect.prop(
       Effect.scoped,
     ),
   { arbitrary: { runs: 30 } },
+);
+
+const catalogOf = (options: Parameters<typeof Basin>[0]) =>
+  Stack(
+    "BasinLayer",
+    {
+      providers: Layer.effect(Cloudflare.Providers, collection([])),
+      state: inMemoryState(),
+    },
+    Cloudflare.Worker(
+      "Host",
+      { main: import.meta.filename },
+      Effect.gen(function* host() {
+        yield* Layer.build(Basin(options));
+
+        return {};
+      }),
+    ),
+  ).pipe(Effect.map((stack): unknown => stack.resources.appEventsCatalog?.Props));
+
+it.effect(
+  "Basin passes its clean-up settings and token to the catalog, and nothing by default",
+  () =>
+    Effect.gen(function* oneLayer() {
+      const snapshotExpiration = {
+        maxSnapshotAge: "7d",
+        minSnapshotsToKeep: 1,
+        state: "enabled",
+      } as const;
+
+      vi.unstubAllEnvs();
+      vi.stubEnv("EVENTS_SINK_TOKEN", WIDE);
+      vi.stubEnv("EVENTS_CATALOG_TOKEN", "fake-default-token");
+      vi.stubEnv("SECOND_TOKEN", "fake-second-token");
+
+      const plain = yield* catalogOf({ id: "app" });
+      const tuned = yield* catalogOf({
+        catalogTokenVariable: "SECOND_TOKEN",
+        id: "app",
+        maintenance: { snapshotExpiration },
+      });
+
+      expect(tokenIn(plain)).toBe("fake-default-token");
+      expect(plain).not.toHaveProperty("snapshotExpiration");
+      expect(tokenIn(tuned)).toBe("fake-second-token");
+      expect(tuned).toMatchObject({ snapshotExpiration });
+    }).pipe(
+      Effect.provideService(Stage, "test"),
+      Effect.provideService(AlchemyContext, { adopt: false, dev: false, dotAlchemy: ".alchemy" }),
+      Effect.scoped,
+    ),
 );

@@ -17,6 +17,8 @@ export interface BasinOptions {
    */
   readonly catalogTokenVariable?: string;
   readonly id: string;
+  /** Compaction and snapshot expiry. Left out, deleted rows can stay in old files. */
+  readonly maintenance?: CatalogMaintenance;
 }
 
 export const EVENTS_TABLE = "events_raw";
@@ -115,7 +117,11 @@ export const icebergSink = ({
     }).pipe(retain());
   });
 
-export const Basin = ({ catalogTokenVariable = CATALOG_TOKEN_VARIABLE, id }: BasinOptions) =>
+export const Basin = ({
+  catalogTokenVariable = CATALOG_TOKEN_VARIABLE,
+  id,
+  maintenance = {},
+}: BasinOptions) =>
   Layer.unwrap(
     Effect.gen(function* buildBasinEvents() {
       const { bucket, salt, stream } = yield* basinFoundation({ id });
@@ -124,6 +130,7 @@ export const Basin = ({ catalogTokenVariable = CATALOG_TOKEN_VARIABLE, id }: Bas
         yield* icebergSink({
           bucketName: bucket.bucketName,
           catalogTokenVariable,
+          maintenance,
           name: `${id}Events`,
           streamName: stream.name,
           table: EVENTS_TABLE,
