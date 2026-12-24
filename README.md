@@ -236,14 +236,14 @@ const events = wideLayer({
 **What it promises**
 
 - The work's answer or failure comes back unchanged, whatever happens to the event.
-- Writing takes at most `handoffDeadline`, 1 second by default. Pass `runInBackground` to send after the response.
+- Writing takes at most `handoffDeadline`, 1 second by default. Pass `runInBackground` to send after the response. Give it something that outlives the request, such as `waitUntil` or a detached fork. A plain child fork ends with the write, and takes the send with it.
 - An event is written on success, refusal, failure, crash and interruption. A host that kills the process first leaves none, so this is not an audit log.
 
 **What it keeps out**
 
-There is no field kind for free text. `label` takes a list written in code, and anything else becomes `unlisted`. `count`, `millis`, `measure`, `time` and `flag` are bounded. `ref` and `personRef` store a keyed hash, never the identifier. A value that doesn't fit is left out and counted in `dropped`.
+There is no field kind for free text. `label` takes a list written in code, and anything else becomes `unlisted`. `count` stops at a million, `millis` at one day and `time` runs from 2000 to 2100, because a phone number or an account number is a number too. `measure` takes your own range. `flag` is true or false. `ref` and `personRef` store a keyed hash, never the identifier. A value that doesn't fit is left out and counted in `dropped`.
 
-A `personRef`, a `clientRef` and a trace id that came from the caller are recorded only when `verified` is `true`. Error messages are never read, in the row, the span or the log.
+A `personRef`, a `clientRef` and a trace id that came from the caller are recorded only when `verified` is `true`. Error messages are never read, in the row, the span or the log. People are left off spans, where an erase can't reach; the trace id joins the two.
 
 **Refs and keys**
 
@@ -284,9 +284,14 @@ const fetch = withWideCollector({
 - **`202` means kept.** It is sent only after the stream confirms the rows.
 - **Who may write for whom.** A customer's secret writes for that customer only. A product's secret writes for the customers it owns; the product takes the tenant from the caller it has just authenticated, never from the request.
 - **Two secrets can work at once,** so you can replace one without losing events. A secret listed for two callers is refused.
-- **`accepted`** counts rows per tenant and hour. Keep it outside the table, and compare it with the rows that land.
+- **`accepted`** counts rows per tenant and hour. Keep it outside the table. It counts repeats, so compare it with `landed + repeats` from the hourly query, not with `landed`.
 - **`admit`** is your limit per tenant.
 - A batch with any event outside its contract is refused whole. The log says how many events and which kind of error, never a value.
+
+- **Deploy the collector before the app** when you add a label or a field. Until it knows them it refuses those events with a `400`, and the app doesn't try a `400` again.
+- **It can't tell where a trace id came from.** The app leaves out one that a stranger sent. The collector only checks the shape.
+
+When an event isn't written, the app logs why, such as `NotAccepted 401` for a wrong secret, `NotAccepted 503` for an outage or `NotAccepted 0` for no answer.
 
 The general ingest route refuses wide events, because it takes any body. Give the two routes different secrets.
 

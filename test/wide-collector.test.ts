@@ -10,6 +10,7 @@ import { TestClock } from "effect/testing";
 
 import { EventSink, EventSinkError } from "../src/index.js";
 import type { RawEvent } from "../src/index.js";
+import { describeFailure } from "../src/describe-failure.js";
 import { ingestEvents } from "../src/ingest.js";
 import { WIDE_COLLECTOR_PATH, withWideCollector } from "../src/wide-collector.js";
 import type { Accepted, WideCollectorOptions } from "../src/wide-collector.js";
@@ -239,6 +240,37 @@ describe("from the app to the table", () => {
     }),
   );
 
+  it.live("the app's log tells a wrong secret from an outage", () =>
+    Effect.gen(function* whichFailure() {
+      const lineFor = (replies: readonly (typeof Reply.Type)[], secret = secretOf("acme")) =>
+        Effect.gen(function* sendAndRead() {
+          const lines: string[] = [];
+
+          yield* sendFrom(network(collector(), replies), { secret }).pipe(
+            Effect.provide(
+              Logger.layer([
+                Logger.make((log) => {
+                  lines.push(JSON.stringify(log.message));
+                }),
+              ]),
+            ),
+          );
+
+          return lines.join("\n");
+        });
+
+      expect(yield* lineFor([], secretOf("nobody"))).toContain("NotAccepted 401");
+      expect(yield* lineFor(["broken", "broken", "broken"])).toContain("NotAccepted 503");
+      expect(yield* lineFor(["refused", "refused", "refused"])).toContain("NotAccepted 0");
+    }),
+  );
+
+  it("a thrown record's name is a person's, not an error's", () => {
+    expect(describeFailure(Cause.die({ name: "Sam" }))).toBe("unnamed");
+    expect(describeFailure(Cause.die(new TypeError("Sam")))).toBe("TypeError");
+    expect(describeFailure(Cause.fail({ _tag: "Busy", status: 503 }))).toBe("Busy 503");
+  });
+
   it.live("with no collector set the sender is silent, and half a setting is reported", () =>
     Effect.gen(function* senderOff() {
       const target = collector();
@@ -306,6 +338,30 @@ describe("the collector checks everything again", () => {
         expect(target.lines).toHaveLength(1);
         expect(target.lines[0]).toContain(`a batch of ${goodFirst ? "2" : "1"}`);
         expect(target.lines.join("\n")).not.toContain("someone@example.com");
+      }).pipe(atNow),
+  );
+
+  it.effect.prop(
+    "nobody is named by a caller who proved nothing",
+    {
+      name: Arbitrary.schema(Schema.Literals(["actorRef", "clientRef", "ownerRef"])),
+      verified: Arbitrary.schema(Schema.Literals([true, false, "unsaid"])),
+    },
+    ({ name, verified }) =>
+      Effect.gen(function* unproven() {
+        const target = collector();
+
+        const status = yield* target.post([
+          wideRow({
+            body: {
+              [name]: `r1_${"a".repeat(32)}`,
+              ...(verified === "unsaid" ? {} : { verified }),
+            },
+          }),
+        ]);
+
+        expect(status).toBe(verified === true ? 202 : 400);
+        expect(target.landed).toHaveLength(verified === true ? 1 : 0);
       }).pipe(atNow),
   );
 

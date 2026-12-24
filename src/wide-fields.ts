@@ -20,12 +20,18 @@ export interface Field<Input = never> {
   readonly stored: Schema.Codec<Stored>;
 }
 
+const isStoredType = (value: unknown): value is Stored =>
+  Predicate.isString(value) || Predicate.isNumber(value) || Predicate.isBoolean(value);
+
 export type InputOf<F> = F extends Field<infer Input> ? Input : never;
 
 /** What a label becomes when its value is not on its list. */
 export const UNLISTED = "unlisted";
 
-export const MAX_DURATION_MS = 366 * 24 * 60 * 60 * 1000;
+export const MAX_COUNT = 1_000_000;
+
+/** One day. Longer than that has as many digits as a phone number. */
+export const MAX_DURATION_MS = 24 * 60 * 60 * 1000;
 
 const MAX_REF_INPUT = 1024;
 
@@ -33,12 +39,20 @@ const LABEL = /^[A-Za-z0-9][A-Za-z0-9 ._/:-]{0,79}$/u;
 
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 
-const fits = <Input>(stored: Schema.Codec<Stored>): Field<Input> => {
+/**
+ * Builds a kind. Whatever `convert` makes is checked against `stored` before it is kept, so a value
+ * the row would refuse costs that value and never the whole event.
+ */
+const kindOf = <Input>(
+  stored: Schema.Codec<Stored>,
+  convert: Field["store"] = (value) => Effect.succeed(Option.liftPredicate(isStoredType)(value)),
+  personKind: Option.Option<string> = Option.none(),
+): Field<Input> => {
   const isStored = Schema.is(stored);
 
   return {
-    personKind: Option.none(),
-    store: (value) => Effect.succeed(isStored(value) ? Option.some(value) : Option.none<Stored>()),
+    personKind,
+    store: (value, hash) => convert(value, hash).pipe(Effect.map(Option.filter(isStored))),
     stored,
   };
 };
@@ -60,56 +74,63 @@ export const assertLabels = (names: readonly string[]) => {
 export const label = (names: readonly string[]): Field<string> => {
   const listed = new Set(assertLabels(names));
 
-  return {
-    personKind: Option.none(),
-    store: (value) =>
-      Effect.succeed(
-        Predicate.isString(value)
-          ? Option.some<Stored>(listed.has(value) ? value : UNLISTED)
-          : Option.none<Stored>(),
+  return kindOf(Schema.Literals([...listed, UNLISTED]), (value) =>
+    Effect.succeed(
+      Option.liftPredicate(Predicate.isString)(value).pipe(
+        Option.map((name): Stored => (listed.has(name) ? name : UNLISTED)),
       ),
-    stored: Schema.Literals([...listed, UNLISTED]),
-  };
+    ),
+  );
 };
 
 /** One of a short list the code itself acts on. A value off the list is left out. */
 export const oneOf = <const Name extends string>(names: readonly Name[]): Field<Name> =>
-  fits<Name>(Schema.Literals(names));
+  kindOf<Name>(Schema.Literals(names));
 
-export const count: Field<number> = fits(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)));
+/**
+ * How many. Above a million it is left out, because a phone number or an account number is a whole
+ * number too. Use `measure` for something that is really larger.
+ */
+export const count: Field<number> = kindOf(
+  Schema.Int.check(Schema.isBetween({ maximum: MAX_COUNT, minimum: 0 })),
+);
 
-export const flag: Field<boolean> = fits(Schema.Boolean);
+export const flag: Field<boolean> = kindOf(Schema.Boolean);
 
 export const measure = (range: {
   readonly maximum: number;
   readonly minimum: number;
-}): Field<number> => fits(Schema.Finite.check(Schema.isBetween(range)));
+}): Field<number> => kindOf(Schema.Finite.check(Schema.isBetween(range)));
 
 export const millis: Field<number> = measure({ maximum: MAX_DURATION_MS, minimum: 0 });
 
-/** An instant, given as epoch milliseconds and kept as UTC. */
-export const time: Field<number> = {
-  personKind: Option.none(),
-  store: (value) =>
+const EARLIEST_MS = Date.UTC(2000, 0, 1);
+const LATEST_MS = Date.UTC(2100, 0, 1);
+
+/** An instant from 2000 to 2100, given as epoch milliseconds and kept as UTC. */
+export const time: Field<number> = kindOf(
+  Schema.String.check(Schema.isPattern(ISO_INSTANT)),
+  (value) =>
     Effect.succeed(
-      Predicate.isNumber(value)
-        ? Option.map(DateTime.make(value), (instant): Stored => DateTime.formatIso(instant))
-        : Option.none<Stored>(),
+      Option.liftPredicate(Predicate.isNumber)(value).pipe(
+        Option.filter((at) => at >= EARLIEST_MS && at < LATEST_MS),
+        Option.flatMap((at) => DateTime.make(at)),
+        Option.map((instant): Stored => DateTime.formatIso(instant)),
+      ),
     ),
-  stored: Schema.String.check(Schema.isPattern(ISO_INSTANT)),
-};
+);
 
 const hashed = (kind: string, person: boolean): Field<string> => {
   assertLabels([kind]);
 
-  return {
-    personKind: person ? Option.some(kind) : Option.none(),
-    store: (value, hash) =>
+  return kindOf(
+    Schema.String.check(Schema.isPattern(REF_PATTERN)),
+    (value, hash) =>
       Predicate.isString(value) && value.length > 0 && value.length <= MAX_REF_INPUT
         ? hash(kind, value).pipe(Effect.map(Option.some))
         : Effect.succeed(Option.none<Stored>()),
-    stored: Schema.String.check(Schema.isPattern(REF_PATTERN)),
-  };
+    person ? Option.some(kind) : Option.none(),
+  );
 };
 
 /** An identifier, kept only as a keyed hash. Fields that should join share a `kind`. */
