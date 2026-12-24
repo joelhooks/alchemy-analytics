@@ -16,7 +16,7 @@ uv run --locked erase.py --tenant t_8f3k --ref r1_... --ref r2_... --field actor
 
 - **It only counts unless you add `--delete`.**
 - **A whole customer has to be asked for by name,** with `--whole-tenant` and no refs. A bare `--tenant` is refused, so an empty shell variable can't turn one person's request into a customer's whole history.
-- **A 0 explains itself.** It prints how many rows it read, how many are that tenant's, and how many of those have each field. If no row of the tenant has a field you named, it stops with an error, because the name is probably misspelt.
+- **A 0 explains itself.** It prints how many rows it read, how many are that tenant's, and how many of those have each field. If no row of the tenant has a field you named, it stops with an error, because the name is probably misspelt. If the tenant really never used it, add `--unused-ok`.
 - **Run it again until it finds nothing.** One pass deletes what it can see. The collector takes events up to a day old, so run it again a day later too.
 - **It lets other writers carry on.** The first delete sets the table's `write.delete.isolation-level` to `snapshot`. If compaction gets in first, it starts over.
 - **It waits its turn.** Basin refuses a commit when a table has had too many. We saw about 26 go through in 80 seconds. The tool waits 20 seconds and tries again.

@@ -29,6 +29,11 @@ ATTEMPTS = 6
 WAIT_SECONDS = 20
 
 
+def one_of(value: object, wanted: frozenset[str]) -> bool:
+    """Whether a value from a row is one of these. A junk row can hold a list here, which is no match."""
+    return isinstance(value, str) and value in wanted
+
+
 @dataclass(frozen=True)
 class Target:
     """Whose rows go: one person at a tenant, or, only when asked by name, the whole tenant."""
@@ -64,7 +69,7 @@ class Target:
         body = self.body_of(value)
         if body is None:
             return False
-        return self.whole_tenant or any(body.get(field) in self.refs for field in self.fields)
+        return self.whole_tenant or any(one_of(body.get(field), self.refs) for field in self.fields)
 
 
 @dataclass(frozen=True)
@@ -79,7 +84,7 @@ class Messages:
 
     def holds(self, value: str) -> bool:
         try:
-            return json.loads(value).get("messageId") in self.ids
+            return one_of(json.loads(value).get("messageId"), self.ids)
         except (AttributeError, ValueError):
             return False
 
@@ -100,6 +105,8 @@ def explain(table: Table, target: Target | Messages) -> dict:
     for batch in table.scan(selected_fields=("value",)).to_arrow_batch_reader():
         for value in batch.column("value").to_pylist():
             seen["read"] += 1
+            if value is None:
+                continue
             seen["matching"] += target.holds(value)
             body = target.body_of(value) if isinstance(target, Target) else None
             if body is not None:
@@ -169,16 +176,16 @@ def target_from(options: argparse.Namespace) -> Target | Messages:
     return Target(options.tenant or "", frozenset(options.ref), frozenset(options.field), options.whole_tenant)
 
 
-def run(table: Table, target: Target | Messages, *, delete: bool) -> int:
+def run(table: Table, target: Target | Messages, *, delete: bool, unused_ok: bool = False) -> int:
     """Prints what was looked at and what went. Returns the exit code."""
     seen = explain(table, target)
     missing = never_seen(target, seen)
-    if missing:
+    if missing and not unused_ok:
         print(json.dumps({"error": "no row of this tenant has these fields", "fields": missing, "looked at": seen}))
-        print("Nothing was deleted. Check the names. If this person's rows were the only ones, they are already gone.", file=sys.stderr)
+        print("Nothing was deleted. Check the names. If they are right, this tenant never used those fields, or the rows that did are gone: add --unused-ok.", file=sys.stderr)
         return 2
     found = erase(table, target, dry_run=not delete)
-    print(json.dumps({"deleted" if delete else "would delete": found, "looked at": seen}))
+    print(json.dumps({"deleted" if delete else "would delete": found, "looked at": seen, "fields never seen": missing}))
     return 0
 
 
@@ -189,6 +196,7 @@ def arguments() -> argparse.ArgumentParser:
     parser.add_argument("--whole-tenant", action="store_true", help="every wide event the tenant has")
     parser.add_argument("--ref", action="append", default=[], help="one of the person's refs; repeat for each")
     parser.add_argument("--field", action="append", default=[], help="a person field to look in; repeat for each")
+    parser.add_argument("--unused-ok", action="store_true", help="carry on when no row of the tenant has one of the fields")
     parser.add_argument("--message", action="append", default=[], help="a message id, for a row of any kind")
     parser.add_argument("--delete", action="store_true", help="really delete")
     return parser
@@ -210,7 +218,7 @@ def main() -> None:
         warehouse=os.environ["BASIN_WAREHOUSE"],
         token=os.environ["BASIN_CATALOG_TOKEN"],
     )
-    sys.exit(run(catalog.load_table(options.table), target, delete=options.delete))
+    sys.exit(run(catalog.load_table(options.table), target, delete=options.delete, unused_ok=options.unused_ok))
 
 
 if __name__ == "__main__":

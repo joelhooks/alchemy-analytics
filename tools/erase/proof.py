@@ -28,6 +28,8 @@ import erase as job
 ROOT = tempfile.mkdtemp(prefix="erase-proof-")
 SCHEMA = Schema(NestedField(1, "__ingest_ts", TimestampType(), required=True), NestedField(2, "value", StringType(), required=True))
 ARROW = pa.schema([pa.field("__ingest_ts", pa.timestamp("us"), nullable=False), pa.field("value", pa.string(), nullable=False)])
+SCHEMA_LOOSE = Schema(NestedField(1, "__ingest_ts", TimestampType(), required=True), NestedField(2, "value", StringType()))
+ARROW_LOOSE = pa.schema([pa.field("__ingest_ts", pa.timestamp("us"), nullable=False), pa.field("value", pa.string())])
 PEOPLE = {name: [f"r{v}_{digit * 32}" for v in (1, 2)] for name, digit in (("ann", "a"), ("bob", "b"))}
 TENANTS = ["acme", "acme2", "other"]
 
@@ -186,6 +188,20 @@ type(table).delete = plain
 table.refresh()
 assert job.rows_of(table) == [keep]
 
+# One junk row must not stop a delete, or be deleted by it.
+table = catalog.create_table("default.junk", SCHEMA_LOOSE)
+ann = PEOPLE["ann"][0]
+junk = [None, "", "not json", "[]", "7", '{"body": 7}', '{"body": {"type": "wide", "tenant": ["acme"]}}']
+junk += [json.dumps({"messageId": ["m"], "body": {"type": "wide", "tenant": "acme", "actorRef": odd}}) for odd in ([ann], {"a": ann}, None, 7, True)]
+good = json.dumps({"messageId": "0199a3b2-6f1e-7c3d-8a4b-000000000004", "body": {"type": "wide", "tenant": "acme", "actorRef": ann}})
+table.append(pa.table({"__ingest_ts": [dt.datetime(2026, 1, 1)] * (len(junk) + 1), "value": [*junk, good]}, schema=ARROW_LOOSE))
+target = job.Target("acme", frozenset({ann}), frozenset({"actorRef"}))
+assert job.explain(table, target)["matching"] == 1
+assert job.erase(table, target, dry_run=False) == 1
+assert job.explain(table, job.Messages(ids))["matching"] == 0
+left = table.scan(selected_fields=("value",)).to_arrow().column("value").to_pylist()
+assert sorted(left, key=repr) == sorted(junk, key=repr), "a junk row was lost"
+
 # What an operator can get wrong. Each of these once reported 0 rows, or a whole customer.
 table = catalog.create_table("default.mistakes", SCHEMA)
 ann, bob = PEOPLE["ann"][0], PEOPLE["bob"][0]
@@ -201,7 +217,7 @@ def asked(*arguments):
     said = io.StringIO()
     try:
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
-            code = job.run(table, job.target_from(options), delete=options.delete)
+            code = job.run(table, job.target_from(options), delete=options.delete, unused_ok=options.unused_ok)
     except ValueError as refusal:
         return "refused", str(refusal)
     return code, json.loads(said.getvalue())
@@ -229,6 +245,8 @@ code, said = asked("--tenant", "acme", "--ref", ann, "--field", "actorref", "--d
 assert code == 2 and said["fields"] == ["actorref"], "a misspelt field passed as nothing to delete"
 code, said = asked(*person, "--field", "ownerRef", "--delete")
 assert code == 2 and said["fields"] == ["ownerRef"], "a field the tenant never uses went unnoticed"
+code, said = asked(*person, "--field", "ownerRef", "--unused-ok")
+assert code == 0 and said["would delete"] == 5 and said["fields never seen"] == ["ownerRef"], said
 code, said = asked("--tenant", "acme", "--ref", bob, "--field", "actorRef")
 assert code == 0 and said["would delete"] == 0 and said["looked at"]["with actorRef"] == 5, said
 assert job.rows_of(table) == before, "a refused request changed the table"
