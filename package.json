@@ -1,7 +1,7 @@
 {
-  "name": "alchemy-analytics",
+  "name": "@rat-stack/spoor",
   "version": "0.0.0",
-  "description": "Capture-first, privacy-first request analytics for Alchemy and Effect",
+  "description": "Capture-first, privacy-first analytics for Alchemy and Effect, stored in Cloudflare Basin",
   "license": "MIT",
   "repository": {
     "type": "git",

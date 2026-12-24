@@ -72,7 +72,7 @@ interface Writer {
 }
 
 /** Off unless a layer turns it on. Work observed while it is off just runs. */
-const CurrentWriter = Context.Reference<Option.Option<Writer>>("alchemy-analytics/wide/Writer", {
+const CurrentWriter = Context.Reference<Option.Option<Writer>>("@rat-stack/spoor/wide/Writer", {
   defaultValue: () => Option.none(),
 });
 
@@ -208,7 +208,7 @@ interface Current {
 }
 
 /** Every event around this work, outermost first. */
-const CurrentEvents = Context.Reference<readonly Current[]>("alchemy-analytics/wide/Events", {
+const CurrentEvents = Context.Reference<readonly Current[]>("@rat-stack/spoor/wide/Events", {
   defaultValue: () => [],
 });
 

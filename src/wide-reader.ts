@@ -85,7 +85,7 @@ const basinTable = Effect.fnUntraced(function* basinTable(options: WideReaderOpt
 export class WideReader extends Context.Service<
   WideReader,
   { readonly read: ReturnType<typeof makeReader> }
->()("alchemy-analytics/WideReader") {}
+>()("@rat-stack/spoor/WideReader") {}
 
 export const wideReaderWith = (options: WideReaderOptions) =>
   Layer.effect(

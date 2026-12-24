@@ -5,7 +5,7 @@ set -euo pipefail
 
 version="${1:?usage: test-effect-version.sh <effect-version>}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-work="$(mktemp -d "${TMPDIR:-/tmp}/alchemy-analytics-effect.XXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/spoor-effect.XXXXXX")"
 
 (cd "$root" && git ls-files -co --exclude-standard -z | tar --null -T - -cf -) | tar -xf - -C "$work"
 

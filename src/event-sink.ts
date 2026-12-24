@@ -9,4 +9,4 @@ export class EventSink extends Context.Service<
   {
     readonly send: (events: readonly RawEvent[]) => Effect.Effect<void, EventSinkError>;
   }
->()("alchemy-analytics/EventSink") {}
+>()("@rat-stack/spoor/EventSink") {}

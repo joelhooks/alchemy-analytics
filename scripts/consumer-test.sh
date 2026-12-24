@@ -5,10 +5,10 @@ set -euo pipefail
 
 version="${1:?usage: consumer-test.sh <effect-version>}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-work="$(mktemp -d "${TMPDIR:-/tmp}/alchemy-analytics-consumer.XXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/spoor-consumer.XXXXXX")"
 
 (cd "$root" && pnpm pack --pack-destination "$work" >/dev/null)
-tarball="$(ls "$work"/alchemy-analytics-*.tgz)"
+tarball="$(ls "$work"/rat-stack-spoor-*.tgz)"
 
 cat >"$work/package.json" <<JSON
 {
@@ -16,7 +16,7 @@ cat >"$work/package.json" <<JSON
   "private": true,
   "type": "module",
   "dependencies": {
-    "alchemy-analytics": "file:$tarball",
+    "@rat-stack/spoor": "file:$tarball",
     "effect": "$version"
   }
 }

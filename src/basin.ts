@@ -10,9 +10,9 @@ import { EventSink } from "./event-sink.js";
 import { RawEventSchema } from "./schemas.js";
 import { VisitorSalt } from "./visitor-salt.js";
 
-export interface BasinOptions {
+export interface SpoorOptions {
   /**
-   * The environment variable with this bucket's clean-up token. Two Basins in one app need two
+   * The environment variable with this bucket's clean-up token. Two Spoors in one app need two
    * names, because each token reaches one bucket.
    */
   readonly catalogTokenVariable?: string;
@@ -39,7 +39,7 @@ export const basinStream = (name: string) =>
     return { bucket, stream } as const;
   });
 
-export const basinFoundation = ({ id }: BasinOptions) =>
+export const basinFoundation = ({ id }: SpoorOptions) =>
   Effect.gen(function* declareBasinFoundation() {
     const { bucket, stream } = yield* basinStream(`${id}Events`);
     const salt = yield* Random(`${id}VisitorSalt`).pipe(retain());
@@ -76,7 +76,7 @@ export type CatalogMaintenance = Pick<
 
 export interface IcebergSinkOptions {
   readonly bucketName: Output.Output<string>;
-  /** See `BasinOptions`. Left out, clean-up runs on the sink's token. */
+  /** See `SpoorOptions`. Left out, clean-up runs on the sink's token. */
   readonly catalogTokenVariable?: string | undefined;
   readonly maintenance?: CatalogMaintenance;
   readonly name: string;
@@ -117,13 +117,13 @@ export const icebergSink = ({
     }).pipe(retain());
   });
 
-export const Basin = ({
+export const Spoor = ({
   catalogTokenVariable = CATALOG_TOKEN_VARIABLE,
   id,
   maintenance = {},
-}: BasinOptions) =>
+}: SpoorOptions) =>
   Layer.unwrap(
-    Effect.gen(function* buildBasinEvents() {
+    Effect.gen(function* buildSpoor() {
       const { bucket, salt, stream } = yield* basinFoundation({ id });
 
       if (globalThis.__ALCHEMY_RUNTIME__ !== true) {

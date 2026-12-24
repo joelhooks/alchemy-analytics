@@ -6,10 +6,10 @@ import { Effect, Layer, Redacted, Schema } from "effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
-import { captureEvent } from "alchemy-analytics";
-import { ingestEvents } from "alchemy-analytics/ingest";
-import { EventSinkMemory, memoryEventsLayer } from "alchemy-analytics/memory";
-import { NodeEventSink } from "alchemy-analytics/node";
+import { captureEvent } from "@rat-stack/spoor";
+import { ingestEvents } from "@rat-stack/spoor/ingest";
+import { EventSinkMemory, memoryEventsLayer } from "@rat-stack/spoor/memory";
+import { NodeEventSink } from "@rat-stack/spoor/node";
 
 const secret = Redacted.make("consumer-secret");
 

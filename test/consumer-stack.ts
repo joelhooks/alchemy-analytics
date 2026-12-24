@@ -1,15 +1,15 @@
-import { Basin } from "alchemy-analytics/basin";
-import { withIngestRoute } from "alchemy-analytics/ingest";
-import { NodeEventSink } from "alchemy-analytics/node";
-import { captureEvent, rawEventSchema, toRawEvent, withEventCapture } from "alchemy-analytics";
-import type { EventSink, RawEvent, RawEventOf, VisitorSalt } from "alchemy-analytics";
+import { Spoor } from "@rat-stack/spoor/basin";
+import { withIngestRoute } from "@rat-stack/spoor/ingest";
+import { NodeEventSink } from "@rat-stack/spoor/node";
+import { captureEvent, rawEventSchema, toRawEvent, withEventCapture } from "@rat-stack/spoor";
+import type { EventSink, RawEvent, RawEventOf, VisitorSalt } from "@rat-stack/spoor";
 import { Effect, Redacted, Schema } from "effect";
 import type { Layer } from "effect";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 const app = Effect.succeed(HttpServerResponse.text("ok"));
 
-export const workerEvents: Layer.Layer<EventSink | VisitorSalt, unknown, unknown> = Basin({
+export const workerEvents: Layer.Layer<EventSink | VisitorSalt, unknown, unknown> = Spoor({
   id: "App",
 });
 

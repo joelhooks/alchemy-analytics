@@ -22,6 +22,7 @@ describe("package metadata", () => {
   it("names the public repository, the license and that importing has no side effects", () => {
     expect(manifest).toMatchObject({
       license: "MIT",
+      name: "@rat-stack/spoor",
       repository: { url: "git+https://github.com/joelhooks/alchemy-analytics.git" },
       sideEffects: false,
     });
