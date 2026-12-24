@@ -30,6 +30,7 @@ Until a release is on npm, install from GitHub: `pnpm add github:joelhooks/alche
 | `alchemy-analytics/wide`           | `wideEvent`, `wideLayer`, the field kinds, `refOf`, `refsOf`, `wideSender`                                                                                                                                     |
 | `alchemy-analytics/wide-collector` | `withWideCollector`, `CheckUnavailable`                                                                                                                                                                        |
 | `alchemy-analytics/wide-reader`    | `wideReader`, `WideReader`, `ReadScope`                                                                                                                                                                        |
+| `alchemy-analytics/wide-operator`  | `operatorScope`, for reads across every customer                                                                                                                                                               |
 
 ## Worker: one layer, one line
 
@@ -331,11 +332,13 @@ const speed = Effect.gen(function* () {
 | `landed`   | Rows and repeats each hour, to compare with the collector's count                     |
 | `person`   | What one person did. Give it their refs from `refsOf` and the event's `personFields`. |
 
-- **Two checks.** The query filters by tenant before it removes repeats. Then every row that comes back is checked again. One row of another tenant stops the whole read, logs an error and runs `onCrossing`, which is where your alarm goes.
-- **A scope can't be faked.** Only `ReadScope.forTenant` and `ReadScope.forOperator` make one. An empty or odd tenant is refused; it never means everyone.
-- **`forOperator` sees every customer.** Make it only for an operator's own credential. Only operators are told what a read cost, since that hints at how busy everyone is.
+- **Two checks.** The query filters by tenant before it removes repeats. Then every row that comes back is checked again. One row of another tenant stops the whole read, logs an error and runs `onCrossing`, which is where your alarm goes. The alarm gets 3 seconds.
+- **A scope can't be faked.** Only `ReadScope.forTenant` and `operatorScope` make one. An empty or odd tenant is refused; it never means everyone.
+- **`operatorScope` sees every customer.** It has its own import, `alchemy-analytics/wide-operator`, so a lint rule or a search can prove customer-facing code never uses it. Use it only behind an operator's own credential. Only operators are told what a read cost, since that hints at how busy everyone is.
 - **An answer holds 200 rows** and covers at most 31 days. `truncated` says there was more.
 - **Failures are plain.** `ReadFailed` says `unavailable`, `malformed` or `another-tenant`, and nothing about whose row it was.
+
+**Never give a tenant id to a second customer.** The id is all that separates them. If one customer leaves and a new one gets the same id, the new one sees any row that was left behind, and both checks pass. Use random ids, and keep a list of retired ones. Deleting the old rows isn't enough by itself, since one can arrive late.
 
 The token reads every customer's rows. Keep it on the server, make it read-only, limit it to that bucket, and keep the ref keys where it can't reach them. This package can't stop an app that uses the token with its own SQL, so don't give the token to anything else.
 

@@ -6,6 +6,7 @@ import {
   DateTime,
   Effect,
   Exit,
+  Fiber,
   Layer,
   Logger,
   Option,
@@ -16,9 +17,11 @@ import {
 import * as Arbitrary from "effect/Arbitrary";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import { TestClock } from "effect/testing";
 
 import { MAX_ROWS, REPORTS, makeReader } from "../src/wide-read.js";
 import type { Table } from "../src/wide-read.js";
+import { operatorScope } from "../src/wide-operator.js";
 import * as publicReader from "../src/wide-reader.js";
 import { ReadScope, WideReader, wideReaderWith } from "../src/wide-reader.js";
 import { TableUnavailable } from "../src/wide-table-unavailable.js";
@@ -224,6 +227,43 @@ describe("one customer never sees another's rows", () => {
     }),
   );
 
+  it.effect("a tenant that isn't text is refused, not crashed on", () =>
+    Effect.gen(function* untyped() {
+      for (const wrong of [undefined, null, 1, ["acme"], { toString: () => "acme" }]) {
+        // @ts-expect-error -- plain JavaScript can pass anything; the types already refuse it.
+        const exit = yield* Effect.exit(ReadScope.forTenant(wrong));
+
+        expect(Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined).toHaveProperty(
+          "reason",
+          "tenant",
+        );
+      }
+    }),
+  );
+
+  it.effect("an alarm that hangs or throws doesn't hold the answer, and the rows stay back", () =>
+    Effect.gen(function* stuckAlarm() {
+      const foreign: Row = { decision: "allow", hour: 1, id: 1, ms: 5, tenant: "acme2" };
+      const { table } = sqlTable([foreign], (sql) =>
+        sql.replace("json_get_str(value, 'body', 'tenant') = 'acme'", "1 = 1"),
+      );
+
+      for (const onCrossing of [Effect.never, Effect.die(new Error("pager down"))]) {
+        const read = makeReader(table, { onCrossing });
+        const fiber = yield* Effect.forkChild(
+          Effect.exit(read(yield* ReadScope.forTenant("acme"), "landed", window)),
+        );
+        yield* TestClock.adjust("4 seconds");
+        const exit = yield* Fiber.join(fiber);
+
+        expect(Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined).toHaveProperty(
+          "reason",
+          "another-tenant",
+        );
+      }
+    }),
+  );
+
   it.effect("an object shaped like a scope is not one", () =>
     Effect.gen(function* forged() {
       const { asked, table } = sqlTable([]);
@@ -254,7 +294,7 @@ describe("one customer never sees another's rows", () => {
       }));
 
       const read = makeReader(sqlTable(rows).table);
-      const everyone = yield* read(ReadScope.forOperator(), "refusals", window);
+      const everyone = yield* read(operatorScope(), "refusals", window);
       const one = yield* read(yield* ReadScope.forTenant("acme"), "refusals", window);
 
       expect(new Set(everyone.rows.map(({ tenant }) => tenant))).toStrictEqual(new Set(TENANTS));
@@ -355,6 +395,16 @@ describe("what a read may ask", () => {
 });
 
 describe("the public door", () => {
+  it("offers customers' code no way to ask for everyone", () => {
+    expect(Object.getOwnPropertyNames(ReadScope).toSorted()).toStrictEqual([
+      "forTenant",
+      "length",
+      "name",
+      "prototype",
+      "tenantOf",
+    ]);
+  });
+
   it("offers no way to send SQL", () => {
     expect(Object.keys(publicReader).toSorted()).toStrictEqual([
       "DEFAULT_READ_DEADLINE",
