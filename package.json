@@ -48,6 +48,10 @@
     "./wide-reader": {
       "types": "./dist/wide-reader.d.ts",
       "import": "./dist/wide-reader.js"
+    },
+    "./wide-operator": {
+      "types": "./dist/wide-operator.d.ts",
+      "import": "./dist/wide-operator.js"
     }
   },
   "scripts": {

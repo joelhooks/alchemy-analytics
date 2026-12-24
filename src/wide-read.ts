@@ -19,6 +19,8 @@ export const MAX_ROWS = 200;
 
 export const DEFAULT_READ_DEADLINE: Duration.Input = "20 seconds";
 
+const ALARM_DEADLINE: Duration.Input = "3 seconds";
+
 const MAX_REFS = 50;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const AHEAD_MS = 5 * 60 * 1000;
@@ -260,7 +262,13 @@ export const makeReader = (table: Table, options: ReadOptions = {}) =>
       yield* Effect.logError(
         "wide reader stopped a read: the table returned another tenant's row. The query's tenant filter is broken.",
       );
-      yield* (options.onCrossing ?? Effect.void).pipe(Effect.catchCause(() => Effect.void));
+      yield* (options.onCrossing ?? Effect.void).pipe(
+        Effect.timeoutOrElse({
+          duration: ALARM_DEADLINE,
+          orElse: () => Effect.logError("wide reader's crossing alarm took too long"),
+        }),
+        Effect.catchCause(() => Effect.logError("wide reader's crossing alarm failed")),
+      );
 
       return yield* failed("another-tenant");
     }
