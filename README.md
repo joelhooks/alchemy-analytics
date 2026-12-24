@@ -70,7 +70,9 @@ The catalog, sink and pipeline are declared at deploy time only. They need `EVEN
 
 Cloudflare also keeps a token to run compaction and expiry with. Set `EVENTS_CATALOG_TOKEN` to one that can read and write only this bucket's files and catalog; our live test's clean-up ran on a token like that. Then a sink token that expires doesn't stop deleted rows from being cleared. Without it, the catalog gets the sink's token, as before. Each token reaches one bucket, so two Basins in one app need two: name them with `Basin({ id, catalogTokenVariable })`.
 
-Changing a catalog's compaction or expiry also needs "Workers R2 Data Catalog Write" for the whole account, on the token you deploy with. To declare only the bucket, stream and salt and send nothing, use `basinFoundation({ id })`.
+Rows you delete stay in old files until their snapshots expire, and `Basin` doesn't turn that on by itself. Pass `maintenance` to set it; [the delete tool's README](tools/erase/README.md#deleted-isnt-erased-yet) has the settings. Once a snapshot expires you can't restore it.
+
+Changing a catalog's compaction or expiry also needs "Workers R2 Data Catalog Write" for the whole account, on the token you deploy with. To declare only the bucket, stream and salt and send nothing, use `basinFoundation({ id })`. It needs neither token, so start there if your clean-up token has to name a bucket that doesn't exist yet.
 
 ### Identity modes
 
