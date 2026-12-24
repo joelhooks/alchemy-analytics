@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 
 import pyarrow as pa
@@ -17,37 +18,50 @@ from pyiceberg.exceptions import CommitFailedException, ValidationException
 from pyiceberg.expressions import In
 from pyiceberg.table import Table
 
-REF = re.compile(r"^r[1-9]\d{0,3}_[0-9a-f]{32}$")
-TENANT = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
-MESSAGE = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+REF = re.compile(r"r[1-9][0-9]{0,3}_[0-9a-f]{32}")
+TENANT = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+MESSAGE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+FIELD = re.compile(r"[a-z][A-Za-z0-9]{0,63}")
 ISOLATION = "write.delete.isolation-level"
 ATTEMPTS = 6
 
 
 @dataclass(frozen=True)
 class Target:
-    """Whose rows go. With refs, one person at that tenant. Without, the whole tenant."""
+    """Whose rows go: one person at a tenant, or, only when asked by name, the whole tenant."""
 
     tenant: str
     refs: frozenset[str] = frozenset()
     fields: frozenset[str] = frozenset()
+    whole_tenant: bool = False
 
     def __post_init__(self) -> None:
-        if not TENANT.match(self.tenant):
+        # `fullmatch`, because `$` also accepts a newline at the end, and that would match no row.
+        if not TENANT.fullmatch(self.tenant):
             raise ValueError("tenant is not a tenant id")
-        if not all(REF.match(ref) for ref in self.refs):
+        if not all(REF.fullmatch(ref) for ref in self.refs):
             raise ValueError("a ref is not a ref")
-        if bool(self.refs) != bool(self.fields):
-            raise ValueError("give refs and the fields to look in, or neither")
+        if not all(FIELD.fullmatch(field) for field in self.fields):
+            raise ValueError("a field is not a field name")
+        if self.whole_tenant and (self.refs or self.fields):
+            raise ValueError("a whole tenant has no refs or fields: ask for one or the other")
+        if not self.whole_tenant and not (self.refs and self.fields):
+            raise ValueError("give refs and the fields to look in, or ask for the whole tenant by name")
 
-    def holds(self, value: str) -> bool:
+    def body_of(self, value: str) -> dict | None:
+        """The event's body, when it is one of this tenant's."""
         try:
             body = json.loads(value).get("body")
         except (AttributeError, ValueError):
+            return None
+        ours = isinstance(body, dict) and body.get("type") == "wide" and body.get("tenant") == self.tenant
+        return body if ours else None
+
+    def holds(self, value: str) -> bool:
+        body = self.body_of(value)
+        if body is None:
             return False
-        if not isinstance(body, dict) or body.get("type") != "wide" or body.get("tenant") != self.tenant:
-            return False
-        return not self.refs or any(body.get(field) in self.refs for field in self.fields)
+        return self.whole_tenant or any(body.get(field) in self.refs for field in self.fields)
 
 
 @dataclass(frozen=True)
@@ -57,7 +71,7 @@ class Messages:
     ids: frozenset[str]
 
     def __post_init__(self) -> None:
-        if not self.ids or not all(MESSAGE.match(one) for one in self.ids):
+        if not self.ids or not all(MESSAGE.fullmatch(one) for one in self.ids):
             raise ValueError("give message ids")
 
     def holds(self, value: str) -> bool:
@@ -72,6 +86,29 @@ def matching(table: Table, target: Target | Messages) -> list[str]:
     for batch in table.scan(selected_fields=("value",)).to_arrow_batch_reader():
         values.update(v for v in batch.column("value").to_pylist() if v is not None and target.holds(v))
     return sorted(values)
+
+
+def explain(table: Table, target: Target | Messages) -> dict:
+    """What was looked at, so that finding nothing can be told from looking in the wrong place."""
+    table.refresh()
+    seen = {"read": 0, "matching": 0}
+    if isinstance(target, Target):
+        seen |= {"tenant": 0} | {f"with {field}": 0 for field in sorted(target.fields)}
+    for batch in table.scan(selected_fields=("value",)).to_arrow_batch_reader():
+        for value in batch.column("value").to_pylist():
+            seen["read"] += 1
+            seen["matching"] += target.holds(value)
+            body = target.body_of(value) if isinstance(target, Target) else None
+            if body is not None:
+                seen["tenant"] += 1
+                for field in target.fields:
+                    seen[f"with {field}"] += field in body
+    return seen
+
+
+def never_seen(target: Target | Messages, seen: dict) -> list[str]:
+    """Fields that no row of the tenant has. Most likely a typing mistake."""
+    return [field for field in sorted(getattr(target, "fields", ())) if seen[f"with {field}"] == 0]
 
 
 def allow_other_writers(table: Table) -> None:
@@ -112,22 +149,44 @@ def rows_of(table: Table) -> list[str]:
 
 def target_from(options: argparse.Namespace) -> Target | Messages:
     if options.message:
-        if options.tenant or options.ref or options.field:
+        if options.tenant or options.ref or options.field or options.whole_tenant:
             raise ValueError("give message ids alone, or a tenant")
         return Messages(frozenset(options.message))
-    return Target(options.tenant or "", frozenset(options.ref), frozenset(options.field))
+    return Target(options.tenant or "", frozenset(options.ref), frozenset(options.field), options.whole_tenant)
 
 
-def main() -> None:
+def run(table: Table, target: Target | Messages, *, delete: bool) -> int:
+    """Prints what was looked at and what went. Returns the exit code."""
+    seen = explain(table, target)
+    missing = never_seen(target, seen)
+    if missing:
+        print(json.dumps({"error": "no row of this tenant has these fields", "fields": missing, "looked at": seen}))
+        print("Nothing was deleted. Check the names. If this person's rows were the only ones, they are already gone.", file=sys.stderr)
+        return 2
+    found = erase(table, target, dry_run=not delete)
+    print(json.dumps({"deleted" if delete else "would delete": found, "looked at": seen}))
+    return 0
+
+
+def arguments() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Count matching rows. Deletes them only with --delete.")
     parser.add_argument("--table", default="default.events_raw")
-    parser.add_argument("--tenant", help="whose rows; alone, it means every one of them")
+    parser.add_argument("--tenant", help="whose rows")
+    parser.add_argument("--whole-tenant", action="store_true", help="every wide event the tenant has")
     parser.add_argument("--ref", action="append", default=[], help="one of the person's refs; repeat for each")
     parser.add_argument("--field", action="append", default=[], help="a person field to look in; repeat for each")
     parser.add_argument("--message", action="append", default=[], help="a message id, for a row of any kind")
     parser.add_argument("--delete", action="store_true", help="really delete")
+    return parser
+
+
+def main() -> None:
+    parser = arguments()
     options = parser.parse_args()
-    target = target_from(options)
+    try:
+        target = target_from(options)
+    except ValueError as refusal:
+        parser.error(str(refusal))
 
     from pyiceberg.catalog.rest import RestCatalog
 
@@ -137,8 +196,7 @@ def main() -> None:
         warehouse=os.environ["BASIN_WAREHOUSE"],
         token=os.environ["BASIN_CATALOG_TOKEN"],
     )
-    found = erase(catalog.load_table(options.table), target, dry_run=not options.delete)
-    print(json.dumps({"deleted" if options.delete else "would delete": found}))
+    sys.exit(run(catalog.load_table(options.table), target, delete=options.delete))
 
 
 if __name__ == "__main__":

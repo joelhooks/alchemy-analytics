@@ -1,6 +1,8 @@
 """Prove `erase.py` on a local Iceberg table, over random histories. No network."""
+import contextlib
 import datetime as dt
 import glob
+import io
 import json
 import os
 import random
@@ -74,7 +76,7 @@ for seed in range(seeds):
         table.append(pa.table({"__ingest_ts": stamps, "value": batch}, schema=ARROW))
     before = job.rows_of(table)
     if seed % 3 == 0:
-        target, rule = job.Target("acme"), ("acme", None, ())
+        target, rule = job.Target("acme", whole_tenant=True), ("acme", None, ())
     else:
         refs = PEOPLE["ann"]
         target = job.Target("acme", frozenset(refs), frozenset({"actorRef", "ownerRef"}))
@@ -126,7 +128,7 @@ def busy(one, target):
 job.matching = busy
 passes = []
 while not passes or passes[-1]:
-    passes.append(job.erase(table, job.Target("acme"), dry_run=False))
+    passes.append(job.erase(table, job.Target("acme", whole_tenant=True), dry_run=False))
 assert sum(passes) == 2, f"the late row was missed: {passes}"
 assert len(looks) == len(passes), "a new row was treated as a clash"
 job.matching = real
@@ -152,7 +154,7 @@ def compacted(one, target):
 
 
 job.matching = compacted
-assert job.erase(table, job.Target("acme"), dry_run=False) == 1, "compaction hid a row"
+assert job.erase(table, job.Target("acme", whole_tenant=True), dry_run=False) == 1, "compaction hid a row"
 job.matching = real
 table.refresh()
 assert not compactions and job.rows_of(table) == [keep], "a clash with compaction lost or kept the wrong row"
@@ -164,7 +166,56 @@ for bad in (lambda: job.Messages(frozenset()), lambda: job.Messages(frozenset({"
         continue
     raise AssertionError("accepted a bad message id")
 
-for bad in (dict(tenant=""), dict(tenant="Acme"), dict(tenant="acme", refs=frozenset({"account-1"}), fields=frozenset({"actorRef"})), dict(tenant="acme", refs=frozenset(PEOPLE["ann"]))):
+# What an operator can get wrong. Each of these once reported 0 rows, or a whole customer.
+table = catalog.create_table("default.mistakes", SCHEMA)
+ann, bob = PEOPLE["ann"][0], PEOPLE["bob"][0]
+rows = [json.dumps({"messageId": f"m{n}", "body": {"type": "wide", "tenant": "acme", "actorRef": ann}}) for n in range(5)]
+rows += [json.dumps({"messageId": "m9", "body": {"type": "wide", "tenant": "other", "ownerRef": bob}})]
+table.append(pa.table({"__ingest_ts": [dt.datetime(2026, 1, 1)] * len(rows), "value": rows}, schema=ARROW))
+before = job.rows_of(table)
+
+
+def asked(*arguments):
+    """Runs the command as an operator would. Gives its exit code, or what it refused with."""
+    options = job.arguments().parse_args(list(arguments))
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
+            code = job.run(table, job.target_from(options), delete=options.delete)
+    except ValueError as refusal:
+        return "refused", str(refusal)
+    return code, json.loads(said.getvalue())
+
+
+person = ("--tenant", "acme", "--ref", ann, "--field", "actorRef")
+code, said = asked(*person)
+assert code == 0 and said["would delete"] == 5, said
+assert said["looked at"] == {"read": 6, "matching": 5, "tenant": 5, "with actorRef": 5}, said
+for wrong in (
+    ("--tenant", "acme", "--ref", ann + "\n", "--field", "actorRef"),
+    ("--tenant", "acme\n", "--ref", ann, "--field", "actorRef"),
+    ("--tenant", "acme", "--ref", ann, "--field", "actorRef\n"),
+    ("--tenant", "acme"),
+    ("--tenant", "acme", "--ref", "", "--field", ""),
+    ("--tenant", "acme", "--field", "actorRef"),
+    ("--tenant", "acme", "--ref", ann),
+    ("--tenant", "acme", "--whole-tenant", "--ref", ann, "--field", "actorRef"),
+    ("--tenant", "", "--whole-tenant"),
+    ("--message", "0199a3b2-6f1e-7c3d-8a4b-000000000001\n"),
+    ("--message", "0199a3b2-6f1e-7c3d-8a4b-000000000001", "--tenant", "acme"),
+):
+    assert asked(*wrong, "--delete")[0] == "refused", f"accepted {wrong}"
+code, said = asked("--tenant", "acme", "--ref", ann, "--field", "actorref", "--delete")
+assert code == 2 and said["fields"] == ["actorref"], "a misspelt field passed as nothing to delete"
+code, said = asked(*person, "--field", "ownerRef", "--delete")
+assert code == 2 and said["fields"] == ["ownerRef"], "a field the tenant never uses went unnoticed"
+code, said = asked("--tenant", "acme", "--ref", bob, "--field", "actorRef")
+assert code == 0 and said["would delete"] == 0 and said["looked at"]["with actorRef"] == 5, said
+assert job.rows_of(table) == before, "a refused request changed the table"
+code, said = asked("--tenant", "acme", "--whole-tenant", "--delete")
+assert code == 0 and said["deleted"] == 5 and job.rows_of(table) == before[-1:], said
+
+for bad in (dict(tenant="", whole_tenant=True), dict(tenant="Acme", whole_tenant=True), dict(tenant="acme", refs=frozenset({"account-1"}), fields=frozenset({"actorRef"})), dict(tenant="acme", refs=frozenset(PEOPLE["ann"]))):
     try:
         job.Target(**bad)
     except ValueError:
