@@ -51,3 +51,4 @@ jobs:
       - uses: actions/checkout@v4
       - run: pipx install uv==0.13.9
       - run: uv run --locked proof.py 40
+      - run: uv run --locked sweep_proof.py 20
