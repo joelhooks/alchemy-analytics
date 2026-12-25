@@ -11,7 +11,7 @@ Spoor is the trail an animal leaves behind. This is the package that was called 
 <details>
 <summary>Moving from <code>alchemy-analytics</code></summary>
 
-1. In `package.json`, change the dependency's name to `@rat-stack/spoor` and point it at a new commit. The GitHub address stays the same. Update the `allowBuilds` line below to match. Change the name in your imports too; the paths after it are the same.
+1. In `package.json`, change the dependency's name to `@rat-stack/spoor` and point it at a new commit. The GitHub address stays the same. Check the `allowBuilds` line below. Change the name in your imports too; the paths after it are the same.
 2. Change `Basin({ id })` to `Spoor({ id })`. **Keep your `id`.** Your storage is named from it, so the same id keeps the same bucket and table.
 3. Read the deploy plan. It should replace and delete nothing. If it does, stop.
 
@@ -29,12 +29,21 @@ pnpm add alchemy@2.0.0-beta.87 @alchemy.run/cloudflare@2.0.0-beta.87
 
 Effect is a peer dependency, `~4.2.0`, so your app and this package share one runtime. Alchemy and `@alchemy.run/cloudflare` are optional peers. Only `@rat-stack/spoor/basin` imports them.
 
-**Spoor isn't on npm.** Install it from GitHub at a commit you've chosen, and import it as `@rat-stack/spoor`. The `prepare` script builds `dist`, and pnpm runs it only if your `pnpm-workspace.yaml` allows that exact commit. Change this line whenever you change the commit:
+**Spoor isn't on npm.** Install it from GitHub at a commit you've chosen, and import it as `@rat-stack/spoor`. The `prepare` script builds `dist`, and pnpm runs it only if your `pnpm-workspace.yaml` allows it. **The line depends on your pnpm version,** and each version refuses the other's line:
 
 ```yaml
 allowBuilds:
+  # pnpm 11.29. Change it whenever you change the commit.
   "@rat-stack/spoor@https://codeload.github.com/joelhooks/alchemy-analytics/tar.gz/<commit>": true
 ```
+
+```yaml
+allowBuilds:
+  # pnpm 11.3. It allows any commit, so pin the commit in package.json.
+  "@rat-stack/spoor": true
+```
+
+We tried only those two versions. If yours fails with `ERR_PNPM_INVALID_VERSION_UNION`, use the short line. If it fails with `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`, use the long one.
 
 ## Entry points
 
