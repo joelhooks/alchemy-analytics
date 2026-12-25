@@ -62,8 +62,15 @@ export interface Accepted {
 export interface WideCollectorOptions extends BatchLimits {
   /** Counts what the stream confirmed, somewhere other than the table, so loss can be seen. */
   readonly accepted: (counts: readonly Accepted[]) => Effect.Effect<void>;
-  /** Whether this tenant may write this many more events now. If it can't tell, let it fail. */
-  readonly admit: (tenant: string, events: number) => Effect.Effect<boolean, CheckUnavailable>;
+  /**
+   * Whether this tenant's service may write this many more events now. Count each service apart, or a
+   * flood on a public page uses up the limit its other services need. If it can't tell, let it fail.
+   */
+  readonly admit: (
+    tenant: string,
+    events: number,
+    service: string,
+  ) => Effect.Effect<boolean, CheckUnavailable>;
   readonly credentials: readonly WideCredential[];
   /** Every event this collector takes. Any other is refused. */
   readonly events: readonly WideBody[];
@@ -225,7 +232,7 @@ export const collectWideEvents = (options: WideCollectorOptions) => {
       return respond(202, { accepted: 0 });
     }
 
-    const { tenant } = first;
+    const { service, tenant } = first;
 
     // One tenant to a batch, so one that is over its limit never holds up another.
     if (checked.some((event) => event.tenant !== tenant)) {
@@ -236,17 +243,22 @@ export const collectWideEvents = (options: WideCollectorOptions) => {
 
     if (
       checked.some(
-        ({ name, service }) => !mayWriteEvents.includes(name) || !services.includes(service),
+        (event) => !mayWriteEvents.includes(event.name) || !services.includes(event.service),
       )
     ) {
       return yield* reject(403, "not this credential's service or event");
+    }
+
+    // Each service has its own limit, so a batch can't be counted against two.
+    if (checked.some((event) => event.service !== service)) {
+      return yield* reject(400, "a batch holds one service");
     }
 
     if (!(yield* answered("a tenant", mayWrite(grant.value, tenant)))) {
       return yield* reject(403, "not this credential's tenant");
     }
 
-    if (!(yield* answered("a limit", options.admit(tenant, checked.length)))) {
+    if (!(yield* answered("a limit", options.admit(tenant, checked.length, service)))) {
       return yield* reject(429, "too many events for now");
     }
 

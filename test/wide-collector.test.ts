@@ -764,6 +764,76 @@ describe("one customer cannot write as another", () => {
       expect(target.landed.map((event) => bodyOf(event, "tenant"))).toStrictEqual(["two", "two"]);
     }).pipe(atNow),
   );
+
+  it.effect.prop(
+    "a flood on one service never uses up another's limit, and a mixed batch reaches neither",
+    {
+      batches: Arbitrary.array(
+        Arbitrary.schema(
+          Schema.Struct({
+            first: Schema.Literals(["hub", "site"]),
+            second: Schema.Literals(["hub", "site", "none"]),
+          }),
+        ),
+        { maxLength: 12 },
+      ),
+    },
+    ({ batches }) =>
+      Effect.gen(function* flood() {
+        const LIMIT = 4;
+        const used = { hub: 0, site: 0 };
+        const kept = { hub: 0, site: 0 };
+        const asked = new Map<string, number>();
+
+        const target = collector({
+          admit: (tenant, events, service) =>
+            Effect.sync(() => {
+              const key = `${tenant}/${service}`;
+              const total = (asked.get(key) ?? 0) + events;
+              asked.set(key, total);
+
+              return total <= LIMIT;
+            }),
+          credentials: [
+            {
+              events: ["test.tool"],
+              secrets: [secretOf("acme")],
+              services: ["hub", "site"],
+              tenant: "acme",
+            },
+          ],
+        });
+
+        for (const { first, second } of batches) {
+          const services = second === "none" ? [first] : [first, second];
+          const mixed = services.some((service) => service !== first);
+
+          if (!mixed) {
+            used[first] += services.length;
+          }
+
+          const allowed = !mixed && used[first] <= LIMIT;
+
+          if (allowed) {
+            kept[first] += services.length;
+          }
+
+          const status = yield* target.post(
+            services.map((service, index) => wideRow({ body: { service }, id: index + 1 })),
+          );
+
+          const unmixed = allowed ? 202 : 429;
+
+          expect(status).toBe(mixed ? 400 : unmixed);
+        }
+
+        const landed = (service: string) =>
+          target.landed.filter((event) => bodyOf(event, "service") === service).length;
+
+        expect({ hub: landed("hub"), site: landed("site") }).toStrictEqual(kept);
+      }).pipe(atNow),
+    { arbitrary: { runs: 60 } },
+  );
 });
 
 describe("accepted means kept", () => {
