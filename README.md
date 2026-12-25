@@ -45,7 +45,7 @@ allowBuilds:
 | `@rat-stack/spoor/ingest`         | `withIngestRoute`, `ingestEvents`, `IngestBatchSchema`, the ingest limits                                                                                                                                      |
 | `@rat-stack/spoor/node`           | `NodeEventSink`, `nodeEventSink`, the buffer defaults                                                                                                                                                          |
 | `@rat-stack/spoor/memory`         | `memoryEventsLayer`, `EventSinkMemory` for tests                                                                                                                                                               |
-| `@rat-stack/spoor/wide`           | `wideEvent`, `wideLayer`, the field kinds, `refOf`, `refsOf`, `wideSender`                                                                                                                                     |
+| `@rat-stack/spoor/wide`           | `wideEvent`, `wideLayer`, the field kinds, `refOf`, `refsOf`, `wideSender`, `TokenUnavailable`                                                                                                                 |
 | `@rat-stack/spoor/wide-collector` | `withWideCollector`, `CheckUnavailable`                                                                                                                                                                        |
 | `@rat-stack/spoor/wide-reader`    | `wideReader`, `WideReader`, `ReadScope`                                                                                                                                                                        |
 | `@rat-stack/spoor/wide-operator`  | `operatorScope`, for reads across every customer                                                                                                                                                               |
@@ -295,6 +295,20 @@ const events = wideLayer({
 
 It tries 3 times when the collector is busy, broken or out of reach, with the same `messageId` each time, so a repeat counts once. A refusal that won't change isn't tried again. With neither `secret` nor `url` it sends nothing.
 
+**Without a stored secret.** If your host signs short-lived tokens, pass `token` instead of `secret`. The app then holds nothing worth stealing for long:
+
+```ts
+wideSender({
+  token: Effect.tryPromise({
+    try: () => getVercelOidcToken({ audience: "https://collector.example.com" }),
+    catch: (cause) => new TokenUnavailable({ cause }),
+  }).pipe(Effect.map((token) => Redacted.make(token))),
+  url: "https://collector.example.com/_analytics/wide",
+});
+```
+
+It gets a token for each try, and posts nothing without one. Getting it has the same time limit as a post. With no `url` it never asks. We haven't tried this with a real host's token yet.
+
 ### Receiving them
 
 On your Worker, `withWideCollector` checks each event against its contract again and writes it to the `EventSink`, such as `Spoor`.
@@ -313,11 +327,13 @@ const fetch = withWideCollector({
     },
   ],
   events: [toolCall],
-})(app).pipe(Effect.provideContext(basin));
+})(app).pipe(Effect.provideContext(spoor));
 ```
 
 - **`202` means kept.** It is sent only after the stream confirms the rows.
 - **Who may write for whom.** A customer's secret writes for that customer only. A product's secret writes for the customers it owns; the product takes the tenant from the caller it has just authenticated, never from the request.
+- **A signed token instead of a secret:** pass `identify`. It gets the bearer token, checks it however you like, and answers with the same `events`, `services`, and `tenant` or `owns` as a credential, without `secrets`. `Option.none()` is a final no, answered with `401`. If the signing keys can't be read, fail with `CheckUnavailable`, and the app tries again. A stored secret never reaches it. If everyone uses tokens, pass `credentials: []`.
+- **Check the token's audience in `identify`.** It must name this collector and nothing else, or another service could pass on a token it was sent. A copied token works until it expires.
 - **A credential also lists its events and services.** Without that, a customer could write rows that look like your own record of them.
 - **`owns` and `admit` may fail.** Do a real lookup, and turn a database error into `CheckUnavailable`. The collector answers `503` and the app tries again. A `false` is final, and those events are gone.
 - **Two secrets can work at once,** so you can replace one without losing events. A secret listed for two callers is refused.
@@ -328,7 +344,7 @@ const fetch = withWideCollector({
 - **Deploy the collector before the app** when you add a label or a field. Until it knows them it refuses those events with a `400`, and the app doesn't try a `400` again.
 - **It can't tell where a trace id came from.** The app leaves out one that a stranger sent. The collector only checks the shape.
 
-When an event isn't written, the app logs why, such as `NotAccepted 401` for a wrong secret, `NotAccepted 503` for an outage or `NotAccepted 0` for no answer.
+When an event isn't written, the app logs why, such as `NotAccepted 401` for a wrong secret or token, `NotAccepted 503` for an outage, `NotAccepted 0` for no answer or `NoToken` when it couldn't get one.
 
 The general ingest route refuses wide events, because it takes any body. Give the two routes different secrets.
 

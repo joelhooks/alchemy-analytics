@@ -1,5 +1,4 @@
-import { Clock, DateTime, Effect, Option, Schema } from "effect";
-import type { Redacted } from "effect";
+import { Clock, DateTime, Effect, Option, Redacted, Schema } from "effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import type * as HttpServerResponse from "effect/http/HttpServerResponse";
 
@@ -23,22 +22,20 @@ import type { WideBody } from "./wide-event.js";
 
 export const WIDE_COLLECTOR_PATH = "/_analytics/wide";
 
-/** What `owns` and `admit` fail with when they can't tell, such as when a database is down. */
+/** What `identify`, `owns` and `admit` fail with when they can't tell, such as when a database is down. */
 export class CheckUnavailable extends Schema.TaggedError<CheckUnavailable>()("CheckUnavailable", {
   cause: Schema.Defect(),
 }) {}
 
 /**
- * Who a secret belongs to. A customer's own secret names the customer. A product's secret sends for
+ * What a caller may write. A customer's own grant names the customer. A product's grant sends for
  * all its customers, so the product says which one, from the caller it has just authenticated, and
  * `owns` looks up that the customer is the product's. If the lookup fails, let it fail: `false` is final,
  * and the app would drop the events.
  */
-export type WideCredential = {
+export type WideGrant = {
   /** The events it may write, by name. Otherwise a customer could write rows that look like yours. */
   readonly events: readonly string[];
-  /** Two secrets may work at once, so one can be replaced without losing events. */
-  readonly secrets: readonly Redacted.Redacted[];
   /** The services it may write as. */
   readonly services: readonly string[];
 } & (
@@ -48,6 +45,12 @@ export type WideCredential = {
     }
   | { readonly owns?: never; readonly tenant: string }
 );
+
+/** A grant for whoever holds one of these secrets. */
+export type WideCredential = WideGrant & {
+  /** Two secrets may work at once, so one can be replaced without losing events. */
+  readonly secrets: readonly Redacted.Redacted[];
+};
 
 export interface Accepted {
   readonly events: number;
@@ -64,6 +67,13 @@ export interface WideCollectorOptions extends BatchLimits {
   readonly credentials: readonly WideCredential[];
   /** Every event this collector takes. Any other is refused. */
   readonly events: readonly WideBody[];
+  /**
+   * Says what a caller without a stored secret may write, such as one with a token its platform
+   * signed. `none` is a final no. If the check couldn't be made, let it fail, and the app tries again.
+   */
+  readonly identify?: (
+    token: Redacted.Redacted,
+  ) => Effect.Effect<Option.Option<WideGrant>, CheckUnavailable>;
   readonly path?: string;
 }
 
@@ -84,9 +94,19 @@ const decodeRawEvent = Schema.decodeUnknownEffect(RawEventSchema);
 
 const HasBody = Schema.decodeUnknownEffect(Schema.Struct({ body: Schema.Unknown }));
 
-const credentialFor = Effect.fnUntraced(function* credentialFor(
+/** A check that couldn't be made is not a no. The app tries a 503 again, and never a 401 or 403. */
+const answered = <A>(what: string, check: Effect.Effect<A, CheckUnavailable>) =>
+  check.pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning(`wide collector could not check ${what}: ${describeFailure(cause)}`).pipe(
+        Effect.andThen(reject(503, "try again")),
+      ),
+    ),
+  );
+
+const grantFor = Effect.fnUntraced(function* grantFor(
   presented: string,
-  credentials: readonly WideCredential[],
+  { credentials, identify }: Pick<WideCollectorOptions, "credentials" | "identify">,
 ) {
   // Every secret is compared, so the time taken says nothing about which one was close.
   // oxlint-disable-next-line unicorn/no-array-method-this-argument -- Effect.filter is the Effect combinator, not an array method.
@@ -103,9 +123,23 @@ const credentialFor = Effect.fnUntraced(function* credentialFor(
     yield* Effect.logWarning(
       `wide collector refused a secret that belongs to credentials ${positions}. A secret listed for two callers proves neither. Fix: give each its own.`,
     );
+
+    return Option.none<WideGrant>();
   }
 
-  return matches.length === 1 ? Option.fromUndefinedOr(matches[0]) : Option.none();
+  const [match] = matches;
+
+  if (match !== undefined) {
+    return Option.some<WideGrant>(match);
+  }
+
+  // A stored secret never reaches `identify`, and neither does a request that shows nothing.
+  return identify === undefined || presented === ""
+    ? Option.none<WideGrant>()
+    : yield* answered(
+        "a caller",
+        Effect.suspend(() => identify(Redacted.make(presented))),
+      );
 });
 
 const timeWithin = (sent: string, now: number) =>
@@ -139,20 +173,8 @@ const checkEvent = (contracts: ReadonlyMap<string, WideBody>, now: number) =>
     return { event, name: body.event, service: body.service, tenant: body.tenant };
   });
 
-const mayWrite = (credential: WideCredential, tenant: string) =>
-  credential.owns === undefined
-    ? Effect.succeed(credential.tenant === tenant)
-    : credential.owns(tenant);
-
-/** A check that couldn't be made is not a no. The app tries a 503 again, and never a 403. */
-const answered = (what: string, check: Effect.Effect<boolean, CheckUnavailable>) =>
-  check.pipe(
-    Effect.catchCause((cause) =>
-      Effect.logWarning(`wide collector could not check ${what}: ${describeFailure(cause)}`).pipe(
-        Effect.andThen(reject(503, "try again")),
-      ),
-    ),
-  );
+const mayWrite = (grant: WideGrant, tenant: string) =>
+  grant.owns === undefined ? Effect.succeed(grant.tenant === tenant) : grant.owns(tenant);
 
 const countsOf = (tenant: string, events: readonly RawEvent[]): readonly Accepted[] => {
   const hours = new Map<string, number>();
@@ -175,12 +197,9 @@ export const collectWideEvents = (options: WideCollectorOptions) => {
       return yield* reject(405, "method not allowed");
     }
 
-    const credential = yield* credentialFor(
-      bearerOf(request.headers.authorization),
-      options.credentials,
-    );
+    const grant = yield* grantFor(bearerOf(request.headers.authorization), options);
 
-    if (Option.isNone(credential)) {
+    if (Option.isNone(grant)) {
       return yield* reject(401, "unauthorized");
     }
 
@@ -213,7 +232,7 @@ export const collectWideEvents = (options: WideCollectorOptions) => {
       return yield* reject(400, "a batch holds one tenant");
     }
 
-    const { events: mayWriteEvents, services } = credential.value;
+    const { events: mayWriteEvents, services } = grant.value;
 
     if (
       checked.some(
@@ -223,7 +242,7 @@ export const collectWideEvents = (options: WideCollectorOptions) => {
       return yield* reject(403, "not this credential's service or event");
     }
 
-    if (!(yield* answered("a tenant", mayWrite(credential.value, tenant)))) {
+    if (!(yield* answered("a tenant", mayWrite(grant.value, tenant)))) {
       return yield* reject(403, "not this credential's tenant");
     }
 

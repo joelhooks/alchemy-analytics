@@ -27,6 +27,8 @@ export { MIN_REF_SECRET_LENGTH, refOf, refsOf } from "./wide-refs.js";
 
 export type { RefKey, RefKeys, RefScope } from "./wide-refs.js";
 
+export { TokenUnavailable } from "./token-unavailable.js";
+
 export {
   DEFAULT_ATTEMPTS,
   DEFAULT_ATTEMPT_TIMEOUT,
