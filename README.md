@@ -325,7 +325,7 @@ On your Worker, `withWideCollector` checks each event against its contract again
 ```ts
 const fetch = withWideCollector({
   accepted: (counts) => addToCounter(counts),
-  admit: (tenant, events) => allowance(tenant, events),
+  admit: (tenant, events, service) => allowance(`${tenant}/${service}`, events),
   credentials: [
     { events: ["hub.tool"], secrets: [customerSecret], services: ["hub"], tenant: "t_8f3k" },
     {
@@ -347,7 +347,8 @@ const fetch = withWideCollector({
 - **`owns` and `admit` may fail.** Do a real lookup, and turn a database error into `CheckUnavailable`. The collector answers `503` and the app tries again. A `false` is final, and those events are gone.
 - **Two secrets can work at once,** so you can replace one without losing events. A secret listed for two callers is refused.
 - **`accepted`** counts rows per tenant and hour. Keep it outside the table. It counts repeats, so compare it with `landed + repeats` from the hourly query, not with `landed`.
-- **`admit`** is your limit per tenant.
+- **`admit`** is your limit. Count each tenant's services apart. With one count for a whole tenant, bots on a public form could use it up, and records from that customer's other apps would be turned away.
+- **A batch holds one tenant and one service.** `wideSender` always sends it that way.
 - A batch with any event outside its contract is refused whole. The log says how many events and which kind of error, never a value.
 
 - **Deploy the collector before the app** when you add a label or a field. Until it knows them it refuses those events with a `400`, and the app doesn't try a `400` again.
