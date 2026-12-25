@@ -1,5 +1,15 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Cause, DateTime, Effect, Layer, Logger, Predicate, Redacted, Schema } from "effect";
+import {
+  Cause,
+  DateTime,
+  Effect,
+  Layer,
+  Logger,
+  Option,
+  Predicate,
+  Redacted,
+  Schema,
+} from "effect";
 import * as Arbitrary from "effect/Arbitrary";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
@@ -14,7 +24,15 @@ import { describeFailure } from "../src/describe-failure.js";
 import { ingestEvents } from "../src/ingest.js";
 import { CheckUnavailable, WIDE_COLLECTOR_PATH, withWideCollector } from "../src/wide-collector.js";
 import type { Accepted, WideCollectorOptions } from "../src/wide-collector.js";
-import { count, label, personRef, wideEvent, wideLayer, wideSenderWith } from "../src/wide.js";
+import {
+  TokenUnavailable,
+  count,
+  label,
+  personRef,
+  wideEvent,
+  wideLayer,
+  wideSenderWith,
+} from "../src/wide.js";
 
 const URL_ = `https://collector.example.test${WIDE_COLLECTOR_PATH}`;
 
@@ -181,7 +199,15 @@ const network = (target: Collector, replies: readonly (typeof Reply.Type)[]) => 
 
 const sendFrom = (
   net: ReturnType<typeof network>,
-  { secret = secretOf("acme"), tenant = "acme" } = {},
+  {
+    secret = secretOf("acme"),
+    tenant = "acme",
+    token,
+  }: {
+    readonly secret?: Redacted.Redacted;
+    readonly tenant?: string;
+    readonly token?: Effect.Effect<Redacted.Redacted, TokenUnavailable>;
+  } = {},
 ) =>
   tools.observe("tools/call", tools.note({ rows: 3, tool: "summary" })).pipe(
     Effect.provide(
@@ -193,9 +219,12 @@ const sendFrom = (
         tenant,
       }).pipe(
         Layer.provide(
-          wideSenderWith({ retryDelay: "1 millis", secret, url: URL_ }).pipe(
-            Layer.provide(net.layer),
-          ),
+          wideSenderWith({
+            attemptTimeout: "20 millis",
+            retryDelay: "1 millis",
+            url: URL_,
+            ...(token === undefined ? { secret } : { token }),
+          }).pipe(Layer.provide(net.layer)),
         ),
       ),
     ),
@@ -282,6 +311,8 @@ describe("from the app to the table", () => {
         [{ secret: undefined, url: undefined }, 0],
         [{ secret: secretOf("acme"), url: undefined }, 1],
         [{ secret: secretOf("acme"), url: "http://collector.example.test/x" }, 1],
+        [{ token: Effect.succeed(secretOf("acme")), url: undefined }, 0],
+        [{ token: Effect.succeed(secretOf("acme")), url: "http://collector.example.test/x" }, 1],
       ] as const) {
         const net = network(target, []);
         const lines: string[] = [];
@@ -306,6 +337,183 @@ describe("from the app to the table", () => {
         expect(net.tries).toHaveLength(0);
         expect(lines).toHaveLength(warned);
       }
+    }),
+  );
+});
+
+const tokenOf = (name: string) => Redacted.make(`fake-signed-token-of-${name}`);
+
+/** Stands in for a check of signed tokens. `asked` holds what reached it. */
+const signedTokens = () => {
+  const asked: string[] = [];
+
+  const identify: NonNullable<WideCollectorOptions["identify"]> = (token) => {
+    const shown = Redacted.value(token);
+    asked.push(shown);
+
+    if (shown === Redacted.value(tokenOf("throws"))) {
+      throw new TypeError(shown);
+    }
+
+    if (shown === Redacted.value(tokenOf("keys-down"))) {
+      return Effect.fail(new CheckUnavailable({ cause: new Error(shown) }));
+    }
+
+    if (shown === Redacted.value(tokenOf("hub"))) {
+      return Effect.succeed(Option.some({ tenant: "acme", ...writes }));
+    }
+
+    return shown === Redacted.value(tokenOf("platform"))
+      ? Effect.succeed(
+          Option.some({
+            owns: (tenant: string) => Effect.succeed(["one", "two"].includes(tenant)),
+            ...writes,
+          }),
+        )
+      : Effect.succeed(Option.none());
+  };
+
+  return { asked, identify };
+};
+
+describe("callers with a signed token instead of a secret", () => {
+  it.effect.prop(
+    "a token writes only what its grant allows, and is never logged",
+    {
+      caller: Arbitrary.schema(
+        Schema.Literals(["hub", "platform", "stranger", "keys-down", "throws"]),
+      ),
+      changed: Arbitrary.schema(Schema.Literals(["nothing", "service"])),
+      tenant: Arbitrary.schema(Schema.Literals(["acme", "one", "two", "other"])),
+    },
+    ({ caller, changed, tenant }) =>
+      Effect.gen(function* byToken() {
+        const target = collector({ identify: signedTokens().identify });
+        const service = changed === "service" ? { service: "billing" } : {};
+        const token = tokenOf(caller);
+
+        const writesFor = {
+          hub: ["acme"],
+          "keys-down": [],
+          platform: ["one", "two"],
+          stranger: [],
+          throws: [],
+        }[caller];
+
+        const unknown = {
+          hub: undefined,
+          "keys-down": 503,
+          platform: undefined,
+          stranger: 401,
+          throws: 503,
+        }[caller];
+
+        const allowed = changed === "nothing" && writesFor.some((one) => one === tenant);
+        const expected = unknown ?? (allowed ? 202 : 403);
+
+        expect(yield* target.post([wideRow({ body: { tenant, ...service } })], token)).toBe(
+          expected,
+        );
+        expect(target.landed).toHaveLength(expected === 202 ? 1 : 0);
+        expect(target.lines.join("\n")).not.toContain(Redacted.value(token));
+      }).pipe(atNow),
+    { arbitrary: { runs: 80 } },
+  );
+
+  it.effect("a stored secret, and a request that shows nothing, never reach the token check", () =>
+    Effect.gen(function* keptApart() {
+      const { asked, identify } = signedTokens();
+      const twice = { secrets: [secretOf("shared")], ...writes };
+      const target = collector({
+        credentials: [
+          { secrets: [secretOf("acme")], tenant: "acme", ...writes },
+          { tenant: "one", ...twice },
+          { tenant: "two", ...twice },
+        ],
+        identify,
+      });
+
+      const statuses = yield* Effect.forEach(
+        [secretOf("acme"), secretOf("shared"), Redacted.make("")],
+        (shown) => target.post([wideRow({})], shown),
+      );
+
+      expect(statuses).toStrictEqual([202, 401, 401]);
+      expect(asked).toStrictEqual([]);
+
+      expect(yield* target.post([wideRow({})], tokenOf("hub"))).toBe(202);
+      expect(asked).toStrictEqual([Redacted.value(tokenOf("hub"))]);
+    }).pipe(atNow),
+  );
+
+  it.live.prop(
+    "the app gets a token for each try, and posts nothing without one",
+    {
+      tokens: Arbitrary.array(
+        Arbitrary.schema(Schema.Literals(["good", "fails", "throws", "hangs", "empty"])),
+        { maxLength: 4 },
+      ),
+    },
+    ({ tokens }) =>
+      Effect.gen(function* freshToken() {
+        const target = collector({ identify: signedTokens().identify });
+        const net = network(target, []);
+        const lines: string[] = [];
+        let asked = 0;
+
+        const token = Effect.suspend(() => {
+          const next = tokens[asked] ?? "good";
+          asked += 1;
+
+          return {
+            empty: Effect.succeed(Redacted.make("")),
+            fails: Effect.fail(
+              new TokenUnavailable({ cause: new Error(Redacted.value(tokenOf("hub"))) }),
+            ),
+            good: Effect.succeed(tokenOf("hub")),
+            hangs: Effect.never,
+            throws: Effect.die(new Error(Redacted.value(tokenOf("hub")))),
+          }[next];
+        });
+
+        yield* sendFrom(net, { token }).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make((log) => {
+                lines.push(`${JSON.stringify(log.message)} ${Cause.pretty(log.cause)}`);
+              }),
+            ]),
+          ),
+        );
+
+        const settled = [0, 1, 2].findIndex((index) => (tokens[index] ?? "good") === "good");
+
+        expect(asked).toBe(settled === -1 ? 3 : settled + 1);
+        expect(net.tries).toHaveLength(settled === -1 ? 0 : 1);
+        expect(target.landed).toHaveLength(settled === -1 ? 0 : 1);
+        expect(lines.join("\n")).not.toContain(Redacted.value(tokenOf("hub")));
+        expect(lines.join("\n").includes("NoToken")).toBe(settled === -1);
+      }),
+    { arbitrary: { runs: 40 } },
+  );
+
+  it.live("with no url the app never asks for a token", () =>
+    Effect.gen(function* noUrl() {
+      let asked = 0;
+      const net = network(collector(), []);
+
+      const token = Effect.sync(() => {
+        asked += 1;
+
+        return tokenOf("hub");
+      });
+
+      yield* EventSink.pipe(
+        Effect.flatMap((sink) => sink.send([])),
+        Effect.provide(wideSenderWith({ token, url: undefined }).pipe(Layer.provide(net.layer))),
+      );
+
+      expect([asked, net.tries.length]).toStrictEqual([0, 0]);
     }),
   );
 });
