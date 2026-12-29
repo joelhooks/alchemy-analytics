@@ -15,7 +15,10 @@ import json
 import os
 import sys
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -25,10 +28,28 @@ GRACE_DAYS = 1
 MAX_AGE_HOURS = 26
 TRIES = 3
 WAIT_SECONDS = 600
+CLOCK_LIMIT = dt.timedelta(hours=1)
 
 
 class Problem(RuntimeError):
     """Something an operator has to look at. Its text is safe to log."""
+
+
+def right_clock(uri: str, now: dt.datetime) -> None:
+    """Stops when this machine's clock and the catalog's disagree. File and row ages decide what is deleted,
+    and the times they are measured from come from the catalog's side. No token is sent."""
+    asked = urllib.request.Request(uri, headers={"Cache-Control": "no-cache"})
+    try:
+        with urllib.request.urlopen(asked, timeout=30) as answer:
+            date = answer.headers["Date"]
+    except urllib.error.HTTPError as refused:
+        date = refused.headers["Date"]
+    if not date:
+        raise Problem("the catalog didn't say what time it is, so ages can't be trusted. Nothing was deleted.")
+    off = now - parsedate_to_datetime(date)
+    if abs(off) > CLOCK_LIMIT:
+        way = "ahead of" if off > dt.timedelta() else "behind"
+        raise Problem(f"this machine's clock is {abs(off) / dt.timedelta(hours=1):.1f} hours {way} the catalog's. Nothing was deleted.")
 
 
 def overdue(table: Table, now: dt.datetime, days: int) -> int:
@@ -177,6 +198,12 @@ def main() -> None:
 
     def attempt() -> dict:
         now = dt.datetime.now(dt.timezone.utc)
+        try:
+            right_clock(os.environ["BASIN_CATALOG_URI"], now)
+        except Problem as problem:
+            return {"deletes": False, "problems": [f"clock: {problem}"]}
+        except Exception as error:
+            return {"deletes": False, "problems": [f"couldn't check the clock: {type(error).__name__}"]}
         try:
             from pyiceberg.catalog.rest import RestCatalog
 

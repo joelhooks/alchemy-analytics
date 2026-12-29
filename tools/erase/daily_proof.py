@@ -196,7 +196,7 @@ clean = {"PATH": os.environ["PATH"], "BASIN_CATALOG_URI": "http://127.0.0.1:9", 
 command = lambda *arguments, flags=("-I",): subprocess.run([sys.executable, *flags, os.path.join(HERE, "daily.py"), *arguments], env=clean, capture_output=True, text=True)
 os.remove(state)
 opened = command("run", "--state", state, "--delete")
-assert opened.returncode == 1 and "couldn't open the table" in opened.stdout, opened
+assert opened.returncode == 1 and "couldn't check the clock: URLError" in opened.stdout, opened
 assert SECRET not in opened.stdout + opened.stderr + pathlib.Path(state).read_text(), "it logged the token"
 assert command("check", "--state", state, flags=("-I", "-S")).returncode == 1
 # While it waits to try again, the last good run stands.
@@ -214,34 +214,97 @@ assert command("run", "--state", state, "--keep-days", "6").returncode == 2
 for wrong in (("--max-share", "10"), ("--keep-days", "90", "--max-share", "101"), ("--keep-days", "90", "--max-share", "nan")):
     assert command("run", "--state", state, *wrong).returncode == 2, wrong
 
-# The limits reach the job when they're given on the command line.
+# From here the commands run as they would for real, against a local table and a server that only tells the time.
+import http.server
+import threading
+
 import pyiceberg.catalog.rest
 
-for share, code in (("50", 0), ("10", 1)):
-    table, stray = fresh(REAL_NOW, 1, 80, 91, 200)
-    opened_name = []
+HOUR = dt.timedelta(hours=1)
+told = {"date": lambda: dt.datetime.now(dt.timezone.utc), "status": 404}
+
+
+class Clock(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        assert "authorization" not in {name.lower() for name in self.headers}, "the clock check sent a token"
+        self.send_response_only(told["status"])
+        date = told["date"]()
+        if date is not None:
+            self.send_header("Date", date if isinstance(date, str) else date.strftime("%a, %d %b %Y %H:%M:%S GMT"))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Clock)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+os.environ.update({"BASIN_CATALOG_URI": f"http://127.0.0.1:{server.server_port}/account/bucket", "BASIN_WAREHOUSE": "local", "BASIN_CATALOG_TOKEN": SECRET})
+
+
+def for_real(module, table, *arguments):
+    """Runs a command's own main() on this table. Returns its exit code and what it printed."""
 
     class Local:
         def __init__(self, *_, **__):
             pass
 
         def load_table(self, name):
-            opened_name.append(name)
+            assert name == "default.events_raw"
             return table
 
-    pyiceberg.catalog.rest.RestCatalog, real = Local, pyiceberg.catalog.rest.RestCatalog
-    os.environ.update({name: "local" for name in ("BASIN_CATALOG_URI", "BASIN_WAREHOUSE", "BASIN_CATALOG_TOKEN")})
-    sys.argv = ["daily.py", "run", "--state", state, "--keep-days", "90", "--max-share", share, "--delete"]
+    said = io.StringIO()
+    real, pyiceberg.catalog.rest.RestCatalog = pyiceberg.catalog.rest.RestCatalog, Local
+    argv, sys.argv = sys.argv, [module.__name__, *arguments]
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            daily.main()
-        raise AssertionError("it did not exit")
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            module.main()
+        code = 0
     except SystemExit as left:
-        assert left.code == code, (share, left.code)
+        code = left.code or 0
     finally:
-        pyiceberg.catalog.rest.RestCatalog = real
-    assert opened_name == ["default.events_raw"]
+        pyiceberg.catalog.rest.RestCatalog, sys.argv = real, argv
+    assert SECRET not in said.getvalue()
+    return code, said.getvalue()
+
+
+THE_DAY = ("run", "--state", state, "--keep-days", "90", "--delete")
+
+# The limits reach the job when they're given on the command line.
+for share, code in (("50", 0), ("10", 1)):
+    table, stray = fresh(REAL_NOW, 1, 80, 91, 200)
+    assert for_real(daily, table, *THE_DAY, "--max-share", share)[0] == code, share
     assert ages(table) == ([1, 80, 91, 200] if code else [1, 80]), f"--max-share {share} was not used"
+
+# Every command that deletes by age stops when its clock is wrong, either way, and goes on when it's nearly right.
+for module, arguments in ((daily, THE_DAY), (sweep, ("--delete",)), (job, ("--older-than-days", "90", "--delete"))):
+    for status in (200, 404):
+        for off, stops in ((0 * HOUR, False), (0.9 * HOUR, False), (-0.9 * HOUR, False), (1.1 * HOUR, True), (-1.1 * HOUR, True), (120 * HOUR, True)):
+            told.update(date=lambda off=off: dt.datetime.now(dt.timezone.utc) - off, status=status)
+            table, stray = fresh(REAL_NOW, 1, 80, 91, 200)
+            code, said = for_real(module, table, *arguments)
+            touched = not stray.exists() or ages(table) != [1, 80, 91, 200]
+            assert (code, touched) == ((1, False) if stops else (0, True)), (module.__name__, status, off, code, said)
+            assert not stops or ("ahead of" if off > 0 * HOUR else "behind") in said, said
+
+# No time, or nonsense, is not a right clock.
+for date in (lambda: None, lambda: "soon"):
+    told.update(date=date, status=404)
+    for module, arguments in ((daily, THE_DAY), (sweep, ("--delete",)), (job, ("--older-than-days", "90", "--delete"))):
+        table, stray = fresh(REAL_NOW, 1, 91)
+        try:
+            code = for_real(module, table, *arguments)[0]
+        except (TypeError, ValueError):
+            code = 1
+        assert code == 1 and stray.exists() and ages(table) == [1, 91], (module.__name__, code)
+
+# The check still sees why, and that nothing was deleted.
+told.update(date=lambda: dt.datetime.now(dt.timezone.utc) - 120 * HOUR, status=404)
+for_real(daily, fresh(REAL_NOW, 1)[0], *THE_DAY)
+last = daily.recall(state)
+assert last["deletes"] is False and last["problems"] == ["clock: this machine's clock is 120.0 hours ahead of the catalog's. Nothing was deleted."], last
+server.shutdown()
 
 shutil.rmtree(ROOT)
 print("the daily job and its alarm hold")

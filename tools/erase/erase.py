@@ -261,6 +261,14 @@ def main() -> None:
     except ValueError as refusal:
         parser.error(str(refusal))
 
+    if isinstance(target, Older):
+        import daily
+
+        try:
+            daily.right_clock(os.environ["BASIN_CATALOG_URI"], dt.datetime.now(dt.timezone.utc))
+        except daily.Problem as problem:
+            parser.exit(1, f"{problem}\n")
+
     from pyiceberg.catalog.rest import RestCatalog
 
     catalog = RestCatalog(

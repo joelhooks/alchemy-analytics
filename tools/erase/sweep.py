@@ -120,6 +120,14 @@ def main() -> None:
     if options.older_than_days < MIN_AGE_DAYS:
         parser.error(f"--older-than-days is at least {MIN_AGE_DAYS}")
 
+    import daily
+
+    now = dt.datetime.now(dt.timezone.utc)
+    try:
+        daily.right_clock(os.environ["BASIN_CATALOG_URI"], now)
+    except daily.Problem as problem:
+        parser.exit(1, f"{problem}\n")
+
     from pyiceberg.catalog.rest import RestCatalog
 
     catalog = RestCatalog(
@@ -128,7 +136,7 @@ def main() -> None:
         warehouse=os.environ["BASIN_WAREHOUSE"],
         token=os.environ["BASIN_CATALOG_TOKEN"],
     )
-    found = sweep(catalog.load_table(options.table), dt.datetime.now(dt.timezone.utc), options.older_than_days, dry_run=not options.delete)
+    found = sweep(catalog.load_table(options.table), now, options.older_than_days, dry_run=not options.delete)
     print(json.dumps({"deleted" if options.delete else "would delete": found}))
 
 
