@@ -57,6 +57,39 @@ def ages(table):
     return sorted(json.loads(value)["age"] for value in job.rows_of(table))
 
 
+# A share over the limit deletes nothing at all, stray files included. At the limit, the day goes on.
+for share, stops in ((50, False), (49.9, True), (0, True)):
+    for delete in (False, True):
+        table, stray = fresh(REAL_NOW, 1, 80, 91, 200)
+        did = daily.run(table, REAL_NOW, keep_days=90, snapshot_days=7, delete=delete, max_share=share)
+        gone = delete and not stops
+        assert did["deletes"] is gone, did
+        assert did["problems"] == ([f"share of rows to delete: 2 of 4 rows are past the age limit, more than {share:g}%. Nothing was deleted."] if stops else []), did
+        assert ages(table) == ([1, 80] if gone else [1, 80, 91, 200]) and stray.exists() is not gone, (share, delete)
+
+# Nothing old is never too much, not even in an empty table.
+for table, rows_in in ((fresh(REAL_NOW, 1, 80)[0], 2), (catalog.create_table(f"default.t{next(number)}", SCHEMA), 0)):
+    did = daily.run(table, REAL_NOW, keep_days=90, snapshot_days=7, delete=True, max_share=0)
+    assert did["share of rows to delete"] == f"0 of {rows_in}", did
+    assert not any("share" in problem for problem in did["problems"]), did
+
+# If the count fails, nothing is deleted either.
+table, stray = fresh(REAL_NOW, 1, 91)
+counting = job.expire
+
+
+def uncounted(*arguments, dry_run, **named):
+    if dry_run:
+        raise RuntimeError(SECRET)
+    return counting(*arguments, dry_run=dry_run, **named)
+
+
+job.expire = uncounted
+did = daily.run(table, REAL_NOW, keep_days=90, snapshot_days=7, delete=True, max_share=100)
+job.expire = counting
+assert did["problems"][0] == "share of rows to delete: RuntimeError" and did["deletes"] is False, did
+assert ages(table) == [1, 91] and stray.exists() and SECRET not in json.dumps(did), "it deleted without knowing how much"
+
 # Counting changes nothing. Deleting takes the old rows and the stray, and nothing else.
 for keep, delete in itertools.product((None, 90), (False, True)):
     table, stray = fresh(REAL_NOW, 1, 80, 91, 200)
@@ -178,6 +211,37 @@ assert (during.returncode, during.stdout) == (0, "ok\n"), "a check during the wa
 passed = command("check", "--state", state, flags=("-I", "-S"))
 assert (passed.returncode, passed.stdout) == (0, "ok\n"), passed
 assert command("run", "--state", state, "--keep-days", "6").returncode == 2
+for wrong in (("--max-share", "10"), ("--keep-days", "90", "--max-share", "101"), ("--keep-days", "90", "--max-share", "nan")):
+    assert command("run", "--state", state, *wrong).returncode == 2, wrong
+
+# The limits reach the job when they're given on the command line.
+import pyiceberg.catalog.rest
+
+for share, code in (("50", 0), ("10", 1)):
+    table, stray = fresh(REAL_NOW, 1, 80, 91, 200)
+    opened_name = []
+
+    class Local:
+        def __init__(self, *_, **__):
+            pass
+
+        def load_table(self, name):
+            opened_name.append(name)
+            return table
+
+    pyiceberg.catalog.rest.RestCatalog, real = Local, pyiceberg.catalog.rest.RestCatalog
+    os.environ.update({name: "local" for name in ("BASIN_CATALOG_URI", "BASIN_WAREHOUSE", "BASIN_CATALOG_TOKEN")})
+    sys.argv = ["daily.py", "run", "--state", state, "--keep-days", "90", "--max-share", share, "--delete"]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            daily.main()
+        raise AssertionError("it did not exit")
+    except SystemExit as left:
+        assert left.code == code, (share, left.code)
+    finally:
+        pyiceberg.catalog.rest.RestCatalog = real
+    assert opened_name == ["default.events_raw"]
+    assert ages(table) == ([1, 80, 91, 200] if code else [1, 80]), f"--max-share {share} was not used"
 
 shutil.rmtree(ROOT)
 print("the daily job and its alarm hold")

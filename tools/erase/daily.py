@@ -1,6 +1,6 @@
 """The daily clean-up job for a Basin table, and the check that it still runs.
 
-  daily.py run --state last.json [--keep-days 90] [--delete]
+  daily.py run --state last.json [--keep-days 90 [--max-share 10]] [--delete]
   daily.py check --state last.json
 
 `run` applies the age limit, sweeps files no snapshot uses, and looks for old snapshots that should
@@ -39,7 +39,7 @@ def overdue(table: Table, now: dt.datetime, days: int) -> int:
     return sum(one.timestamp_ms < limit for one in table.metadata.snapshots if one.snapshot_id != newest.snapshot_id)
 
 
-def run(table: Table, now: dt.datetime, *, keep_days: int | None, snapshot_days: int, delete: bool) -> dict:
+def run(table: Table, now: dt.datetime, *, keep_days: int | None, snapshot_days: int, delete: bool, max_share: float | None = None) -> dict:
     """Does every step it can. Returns what happened, with a list of problems that is empty on a good day."""
     import erase
     import sweep
@@ -79,7 +79,21 @@ def run(table: Table, now: dt.datetime, *, keep_days: int | None, snapshot_days:
 
     if keep_days is not None:
         limit = erase.Older(keep_days)
-        step("rows past the age limit", lambda: erase.expire(table, limit, now.replace(tzinfo=None), dry_run=not delete))
+        moment = now.replace(tzinfo=None)
+
+        def share() -> str:
+            old = erase.expire(table, limit, moment, dry_run=True)
+            rows = table.scan().count()
+            if old * 100 > max_share * rows:
+                raise Problem(f"{old} of {rows} rows are past the age limit, more than {max_share:g}%. Nothing was deleted.")
+            return f"{old} of {rows}"
+
+        if max_share is not None:
+            step("share of rows to delete", share)
+            # Also when the count itself failed: without it, nobody knows how much would go.
+            if did["problems"]:
+                delete = did["deletes"] = False
+        step("rows past the age limit", lambda: erase.expire(table, limit, moment, dry_run=not delete))
     step("unused files", swept)
     step("overdue snapshots", expired)
     return did
@@ -140,6 +154,7 @@ def main() -> None:
     doing.add_argument("--state", required=True, help="where to record the result")
     doing.add_argument("--table", default="default.events_raw")
     doing.add_argument("--keep-days", type=int, help="delete rows that arrived longer ago than this; at least 7. Left out, rows are kept.")
+    doing.add_argument("--max-share", type=float, help="with --keep-days: if more than this percentage of rows is past the limit, delete nothing and record a problem")
     doing.add_argument("--snapshot-days", type=int, default=7, help="the catalog's maxSnapshotAge, in days")
     doing.add_argument("--delete", action="store_true", help="really delete. Without it, everything is only counted.")
     doing.add_argument("--retry", action="store_true", help=f"after a problem, try again up to {TRIES - 1} times, {WAIT_SECONDS // 60} minutes apart")
@@ -157,6 +172,8 @@ def main() -> None:
 
     if options.keep_days is not None and options.keep_days < 7:
         parser.error("--keep-days is at least 7")
+    if options.max_share is not None and (options.keep_days is None or not 0 <= options.max_share <= 100):
+        parser.error("--max-share is a percentage from 0 to 100, and needs --keep-days")
 
     def attempt() -> dict:
         now = dt.datetime.now(dt.timezone.utc)
@@ -164,7 +181,7 @@ def main() -> None:
             from pyiceberg.catalog.rest import RestCatalog
 
             catalog = RestCatalog("basin", uri=os.environ["BASIN_CATALOG_URI"], warehouse=os.environ["BASIN_WAREHOUSE"], token=os.environ["BASIN_CATALOG_TOKEN"])
-            return run(catalog.load_table(options.table), now, keep_days=options.keep_days, snapshot_days=options.snapshot_days, delete=options.delete)
+            return run(catalog.load_table(options.table), now, keep_days=options.keep_days, snapshot_days=options.snapshot_days, delete=options.delete, max_share=options.max_share)
         except Exception as error:
             return {"deletes": options.delete, "problems": [f"couldn't open the table: {type(error).__name__}"]}
 
