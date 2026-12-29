@@ -82,6 +82,7 @@ python3 daily.py check --state last.json
 ```
 
 - **`run`** applies the age limit, sweeps, and checks that nothing unused is left. It also looks for snapshots that should have expired, which is how you find out that Cloudflare's clean-up has stopped or its settings changed. If your `maxSnapshotAge` isn't 7 days, pass `--snapshot-days`.
+- **`--max-share 10`** is a safety stop for `--keep-days`. If more than 10% of the rows are past the limit, or that can't be counted, it deletes nothing that day and records a problem. A wrong clock or a wrong table would otherwise empty it. To let a big day through after you've looked, run it once by hand with a higher number.
 - **One failed step doesn't skip the others.** It exits with 1, and records the kind of error but never its text, which could quote a row.
 - **`--retry`** tries again after a problem, up to twice, 10 minutes apart. Clean-up can remove a file while the sweep is reading it, and that shouldn't raise an alarm. A problem that lasts still does.
 - **An empty table is fine,** unless old files are sitting in its folder.
