@@ -276,7 +276,7 @@ const events = wideLayer({
 
 **What it keeps out**
 
-There is no field kind for free text. `label` takes a list written in code, and anything else becomes `unlisted`. `count` stops at a million, `millis` at one day and `time` runs from 2000 to 2100, because a phone number or an account number is a number too. `measure` takes your own range. `flag` is true or false. `ref` and `personRef` store a keyed hash, never the identifier. A value that doesn't fit is left out and counted in `dropped`.
+There is no field kind for free text. `label` takes a list written in code, and any other word becomes `unlisted`, in the app and again in the collector. `count` stops at a million, `millis` at one day and `time` runs from 2000 to 2100, because a phone number or an account number is a number too. `measure` takes your own range. `flag` is true or false. `ref` and `personRef` store a keyed hash, never the identifier. A value that doesn't fit is left out and counted in `dropped`.
 
 A `personRef`, a `clientRef` and a trace id that came from the caller are recorded only when `verified` is `true`. Error messages are never read, in the row, the span or the log. People are left off spans, where an erase can't reach; the trace id joins the two.
 
@@ -351,7 +351,7 @@ const fetch = withWideCollector({
 - **A batch holds one tenant and one service.** `wideSender` always sends it that way.
 - A batch with any event outside its contract is refused whole. The log says how many events and which kind of error, never a value.
 
-- **Deploy the collector before the app** when you add a label or a field. Until it knows them it refuses those events with a `400`, and the app doesn't try a `400` again.
+- **Add to the collector first, then to the app. Take away in the app first, then in the collector.** An event or a field the collector doesn't know gets a `400` for the whole batch, and the app doesn't try a `400` again. A new word in a `label` is the one safe exception: the collector keeps the event, stores `unlisted` and logs the field's name. The real word is lost for those rows.
 - **It can't tell where a trace id came from.** The app leaves out one that a stranger sent. The collector only checks the shape.
 
 When an event isn't written, the app logs why, such as `NotAccepted 401` for a wrong secret or token, `NotAccepted 503` for an outage, `NotAccepted 0` for no answer or `NoToken` when it couldn't get one.

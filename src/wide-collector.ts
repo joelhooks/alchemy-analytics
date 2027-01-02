@@ -165,7 +165,7 @@ const checkEvent = (contracts: ReadonlyMap<string, WideBody>, now: number) =>
     const { body, messageId, server, source } = yield* decodeSent(sent);
     const contract = yield* Effect.fromOption(Option.fromUndefinedOr(contracts.get(body.event)));
     const receivedAt = yield* Effect.fromOption(timeWithin(server.receivedAt, now));
-    const stored = yield* decodeWideBody(contract, (yield* HasBody(sent)).body);
+    const { stored, swapped } = yield* decodeWideBody(contract, (yield* HasBody(sent)).body);
 
     const event = yield* decodeRawEvent({
       anonymousId: "none",
@@ -177,8 +177,29 @@ const checkEvent = (contracts: ReadonlyMap<string, WideBody>, now: number) =>
       v: 1,
     });
 
-    return { event, name: body.event, service: body.service, tenant: body.tenant };
+    return {
+      event,
+      name: body.event,
+      service: body.service,
+      swapped: swapped.map((field) => `${contract.name} ${field}`),
+      tenant: body.tenant,
+    };
   });
+
+/** Every name in this line comes from the contract. The words themselves are never logged. */
+const logSwapped = (swapped: readonly string[]) => {
+  const times = new Map<string, number>();
+
+  for (const field of swapped) {
+    times.set(field, (times.get(field) ?? 0) + 1);
+  }
+
+  return times.size === 0
+    ? Effect.void
+    : Effect.logWarning(
+        `wide collector kept words it doesn't know as unlisted: ${[...times].map(([field, count]) => `${field} ${String(count)}`).join(", ")}. Fix: list the app's new words in this collector's contract.`,
+      );
+};
 
 const mayWrite = (grant: WideGrant, tenant: string) =>
   grant.owns === undefined ? Effect.succeed(grant.tenant === tenant) : grant.owns(tenant);
@@ -274,6 +295,9 @@ export const collectWideEvents = (options: WideCollectorOptions) => {
           ).pipe(Effect.andThen(reject(502, "sink unavailable"))),
         ),
       );
+
+    // Only now, so that a stranger can't write to the log and a repeat isn't logged twice.
+    yield* logSwapped(checked.flatMap(({ swapped }) => swapped));
 
     // The rows are safe by now. A lost count must not make the app send them again.
     yield* options

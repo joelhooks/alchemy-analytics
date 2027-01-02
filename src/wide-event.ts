@@ -297,15 +297,71 @@ const idIf = (pattern: RegExp, id: string) => (pattern.test(id) ? id : undefined
 
 const decodeRawEvent = Schema.decodeUnknownEffect(RawEventSchema);
 
+/** The words each label may hold, by the label's name. */
+type Words = ReadonlyMap<string, ReadonlySet<string>>;
+
+const wordsOf = (fields: Fields): Words =>
+  new Map(
+    Object.entries(fields).flatMap(([name, { words }]) =>
+      Option.match(words, { onNone: () => [], onSome: (listed) => [[name, listed] as const] }),
+    ),
+  );
+
 /** What a declared event tells whoever checks its rows: its name and the exact shape of its body. */
 export interface WideBody {
   readonly body: Schema.Codec<unknown, unknown>;
   readonly name: string;
+  readonly words: { readonly row: Words; readonly steps: Words };
 }
 
-/** Reads a row body by its contract. A key the contract doesn't list is refused. */
-export const decodeWideBody = ({ body }: WideBody, sent: unknown) =>
-  Schema.decodeUnknownEffect(body, { onExcessProperty: "error" })(sent);
+/** Only a string is swapped. Anything else in a label is a wrong type, and the contract refuses it. */
+const swapWords = (words: Words, sent: unknown) => {
+  if (!Predicate.isObject(sent)) {
+    return { swapped: [], value: sent };
+  }
+
+  const swapped = [...words].flatMap(([name, listed]) => {
+    const word = Object.hasOwn(sent, name) ? sent[name] : undefined;
+
+    return Predicate.isString(word) && !listed.has(word) ? [name] : [];
+  });
+
+  return {
+    swapped,
+    value: { ...sent, ...Object.fromEntries(swapped.map((name) => [name, UNLISTED])) },
+  };
+};
+
+const swapStepWords = (words: Words, row: unknown) => {
+  if (!Predicate.isObject(row) || !Array.isArray(row.steps)) {
+    return { swapped: [], value: row };
+  }
+
+  const steps = row.steps.map((step: unknown) => swapWords(words, step));
+
+  return {
+    swapped: steps.flatMap(({ swapped }) => swapped.map((name) => `steps.${name}`)),
+    value: { ...row, steps: steps.map(({ value }) => value) },
+  };
+};
+
+/**
+ * Reads a row body by its contract. A label word the contract doesn't list becomes `unlisted`, as it
+ * does in the app, and `swapped` names its field. Then the contract decides: a key it doesn't list,
+ * or a value of the wrong shape, is refused.
+ */
+export const decodeWideBody = Effect.fnUntraced(function* decodeWideBody(
+  { body, words }: WideBody,
+  sent: unknown,
+) {
+  const row = swapWords(words.row, sent);
+  const withSteps = swapStepWords(words.steps, row.value);
+
+  return {
+    stored: yield* Schema.decodeUnknownEffect(body, { onExcessProperty: "error" })(withSteps.value),
+    swapped: [...row.swapped, ...withSteps.swapped],
+  };
+});
 
 const WHAT_WENT_WRONG = "A wide event was not written";
 
@@ -614,5 +670,8 @@ export const wideEvent = <const F extends Fields = NoFields, const S extends Fie
           ),
         );
       }),
+
+    /** The words its labels may hold. The collector keeps any other word as `unlisted`. */
+    words: { row: wordsOf({ ...fields, operation: operations }), steps: wordsOf(stepFields) },
   };
 };

@@ -77,6 +77,65 @@ const wideRow = (changes: {
   ...changes.envelope,
 });
 
+/** An event with a label in every place one can be. */
+const worded = wideEvent({
+  denyReasons: ["missing-permission"],
+  errorTags: ["Broken"],
+  fields: { tool: label(["summary"]) },
+  name: "test.tool",
+  operations: ["tools/call"],
+  roles: ["owner"],
+  rules: ["own-rows"],
+  steps: { fields: { table: label(["rows"]) }, names: ["read"] },
+  upstreamStatuses: ["timeout"],
+});
+
+const LISTED = {
+  denyReason: "missing-permission",
+  errorTag: "Broken",
+  operation: "tools/call",
+  role: "owner",
+  rule: "own-rows",
+  "steps.errorTag": "Crashed",
+  "steps.name": "read",
+  "steps.table": "rows",
+  "steps.upstreamStatus": "timeout",
+  tool: "summary",
+  upstreamStatus: "timeout",
+} as const;
+
+const LABELS = [
+  "denyReason",
+  "errorTag",
+  "operation",
+  "role",
+  "rule",
+  "steps.errorTag",
+  "steps.name",
+  "steps.table",
+  "steps.upstreamStatus",
+  "tool",
+  "upstreamStatus",
+] as const;
+
+/** A row with this value in one of its labels, beside a step that is fine. */
+const wordedRow = (
+  place: (typeof LABELS)[number],
+  value: unknown,
+  body: Readonly<Record<string, unknown>> = {},
+) => {
+  const step = { durationMs: 1, name: "read", outcome: "ok" };
+  const inStep = place.startsWith("steps.") ? { [place.slice("steps.".length)]: value } : undefined;
+
+  return wideRow({
+    body:
+      inStep === undefined
+        ? { ...body, [place]: value }
+        : { ...body, steps: [step, { ...step, ...inStep }] },
+    id: 2,
+  });
+};
+
 /** A collector with its table, its counter and its log all in memory. */
 const collector = (overrides: Partial<WideCollectorOptions> = {}) => {
   const landed: RawEvent[] = [];
@@ -129,19 +188,24 @@ const collector = (overrides: Partial<WideCollectorOptions> = {}) => {
       Effect.provide(context),
     );
 
+  const send = (events: readonly unknown[], secret = secretOf("acme")) =>
+    handle(
+      new Request(URL_, {
+        body: JSON.stringify({ events }),
+        headers: { authorization: `Bearer ${Redacted.value(secret)}` },
+        method: "POST",
+      }),
+    );
+
   return {
+    answer: (events: readonly unknown[]) =>
+      send(events).pipe(Effect.map((answer) => HttpServerResponse.toWeb(answer))),
     counted,
     handle,
     landed,
     lines,
-    post: (events: readonly unknown[], secret = secretOf("acme")) =>
-      handle(
-        new Request(URL_, {
-          body: JSON.stringify({ events }),
-          headers: { authorization: `Bearer ${Redacted.value(secret)}` },
-          method: "POST",
-        }),
-      ).pipe(Effect.map(({ status }) => status)),
+    post: (events: readonly unknown[], secret?: Redacted.Redacted) =>
+      send(events, secret).pipe(Effect.map(({ status }) => status)),
     trouble,
   };
 };
@@ -526,12 +590,12 @@ describe("the collector checks everything again", () => {
         Schema.Literals([
           "actorRef",
           "event",
-          "operation",
+          "callerKind",
           "ownerRef",
           "release",
           "rows",
           "service",
-          "tool",
+          "steps",
           "traceId",
           "undeclared",
         ]),
@@ -574,6 +638,107 @@ describe("the collector checks everything again", () => {
         expect(status).toBe(verified === true ? 202 : 400);
         expect(target.landed).toHaveLength(verified === true ? 1 : 0);
       }).pipe(atNow),
+  );
+
+  it.effect.prop(
+    "a word the collector doesn't know is kept as unlisted, and is never stored, logged or answered",
+    {
+      place: Arbitrary.schema(Schema.Literals(LABELS)),
+      word: Arbitrary.schema(
+        Schema.Literals([PRIVATE, "NewError", "", "__proto__", "x".repeat(300)]),
+      ),
+    },
+    ({ place, word }) =>
+      Effect.gen(function* newWord() {
+        const target = collector({ events: [worded] });
+        const answer = yield* target.answer([wideRow({}), wordedRow(place, word)]);
+
+        expect(answer.status).toBe(202);
+        expect(target.landed.map(({ body }) => body)).toStrictEqual([
+          wideRow({}).body,
+          wordedRow(place, "unlisted").body,
+        ]);
+        expect(target.counted).toStrictEqual([
+          { events: 2, hour: "2026-01-01T09", tenant: "acme" },
+        ]);
+        expect(target.lines).toHaveLength(1);
+        expect(target.lines[0]).toContain(`unlisted: test.tool ${place} 1.`);
+
+        // oxlint-disable-next-line typescript/promise-function-async -- the web Response owns this Promise-returning boundary.
+        const answered = yield* Effect.promise(() => answer.arrayBuffer());
+
+        if (word !== "") {
+          expect([new TextDecoder().decode(answered), ...target.lines].join(" ")).not.toContain(
+            word,
+          );
+        }
+      }).pipe(atNow),
+  );
+
+  it.effect.prop(
+    "only a word is swapped: any other value in a label is refused",
+    {
+      place: Arbitrary.schema(Schema.Literals(LABELS)),
+      value: Arbitrary.schema(Schema.Literals(["number", "nothing", "list", "object", "flag"])),
+    },
+    ({ place, value }) =>
+      Effect.gen(function* wrongType() {
+        const target = collector({ events: [worded] });
+        const wrong = {
+          flag: true,
+          list: [PRIVATE],
+          nothing: null,
+          number: 7,
+          object: { a: PRIVATE },
+        };
+
+        expect(yield* target.post([wideRow({}), wordedRow(place, wrong[value])])).toBe(400);
+        expect([target.landed, target.counted]).toStrictEqual([[], []]);
+        expect(target.lines).toHaveLength(1);
+        expect(target.lines[0]).toContain("refused a batch of 2");
+        expect(target.lines[0]).not.toContain("someone@example.com");
+      }).pipe(atNow),
+  );
+
+  it.effect("words that are listed are kept as they are, without a line in the log", () =>
+    Effect.gen(function* listedWords() {
+      const target = collector({ events: [worded] });
+      const rows = LABELS.flatMap((place) => [
+        wordedRow(place, LISTED[place]),
+        wordedRow(place, "unlisted"),
+      ]);
+
+      expect(yield* target.post(rows)).toBe(202);
+      expect(target.landed.map(({ body }) => body)).toStrictEqual(rows.map(({ body }) => body));
+      expect(target.lines).toStrictEqual([]);
+    }).pipe(atNow),
+  );
+
+  it.effect("a swap is logged once, when the rows are safe, however often the app had to try", () =>
+    Effect.gen(function* loggedOnce() {
+      const busy = { now: true };
+      const target = collector({ admit: () => Effect.sync(() => !busy.now), events: [worded] });
+      const rows = [
+        wordedRow("tool", "one"),
+        wordedRow("tool", "two"),
+        wordedRow("steps.name", "three"),
+      ];
+      const swaps = () => target.lines.filter((line) => line.includes("unlisted"));
+
+      expect(yield* target.post(rows, secretOf("nobody"))).toBe(401);
+      expect(yield* target.post([wordedRow("tool", "one", { tenant: "two" })])).toBe(403);
+      expect(yield* target.post(rows)).toBe(429);
+      busy.now = false;
+      target.trouble.sink = true;
+      expect(yield* target.post(rows)).toBe(502);
+      expect(swaps()).toStrictEqual([]);
+
+      target.trouble.sink = false;
+      target.trouble.counter = true;
+      expect(yield* target.post(rows)).toBe(202);
+      expect(swaps()).toHaveLength(1);
+      expect(swaps()[0]).toContain("unlisted: test.tool tool 2, test.tool steps.name 1.");
+    }).pipe(atNow),
   );
 
   it.effect("whatever surrounds the row is rebuilt, never copied", () =>
