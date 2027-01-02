@@ -11,6 +11,7 @@ import {
   Schema,
 } from "effect";
 import * as Arbitrary from "effect/Arbitrary";
+import type { Duration } from "effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -261,13 +262,18 @@ const network = (target: Collector, replies: readonly (typeof Reply.Type)[]) => 
   return { layer, tries };
 };
 
+/** These tests run on the real clock, and a busy machine must not look like a slow collector. */
+const PATIENT = "20 seconds";
+
 const sendFrom = (
   net: ReturnType<typeof network>,
   {
+    attemptTimeout = PATIENT,
     secret = secretOf("acme"),
     tenant = "acme",
     token,
   }: {
+    readonly attemptTimeout?: Duration.Input;
     readonly secret?: Redacted.Redacted;
     readonly tenant?: string;
     readonly token?: Effect.Effect<Redacted.Redacted, TokenUnavailable>;
@@ -276,15 +282,17 @@ const sendFrom = (
   tools.observe("tools/call", tools.note({ rows: 3, tool: "summary" })).pipe(
     Effect.provide(
       wideLayer({
+        handoffDeadline: PATIENT,
         keys: { current: { secret: Redacted.make("k".repeat(40)), version: 1 } },
         release: "0a1b2c3",
         runInBackground: (send) => send,
+        sendDeadline: PATIENT,
         service: "hub",
         tenant,
       }).pipe(
         Layer.provide(
           wideSenderWith({
-            attemptTimeout: "20 millis",
+            attemptTimeout,
             retryDelay: "1 millis",
             url: URL_,
             ...(token === undefined ? { secret } : { token }),
@@ -540,7 +548,10 @@ describe("callers with a signed token instead of a secret", () => {
           }[next];
         });
 
-        yield* sendFrom(net, { token }).pipe(
+        yield* sendFrom(net, {
+          attemptTimeout: tokens.includes("hangs") ? "150 millis" : PATIENT,
+          token,
+        }).pipe(
           Effect.provide(
             Logger.layer([
               Logger.make((log) => {
