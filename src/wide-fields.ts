@@ -18,6 +18,8 @@ export interface Field<Input = never> {
   readonly personKind: Option.Option<string>;
   readonly store: (value: unknown, hash: Hash) => Effect.Effect<Option.Option<Stored>, CryptoError>;
   readonly stored: Schema.Codec<Stored>;
+  /** Set on a label: every word a row may hold, so whoever checks the row can swap any other. */
+  readonly words: Option.Option<ReadonlySet<string>>;
 }
 
 const isStoredType = (value: unknown): value is Stored =>
@@ -54,6 +56,7 @@ const kindOf = <Input>(
     personKind,
     store: (value, hash) => convert(value, hash).pipe(Effect.map(Option.filter(isStored))),
     stored,
+    words: Option.none(),
   };
 };
 
@@ -74,13 +77,16 @@ export const assertLabels = (names: readonly string[]) => {
 export const label = (names: readonly string[]): Field<string> => {
   const listed = new Set(assertLabels(names));
 
-  return kindOf(Schema.Literals([...listed, UNLISTED]), (value) =>
-    Effect.succeed(
-      Option.liftPredicate(Predicate.isString)(value).pipe(
-        Option.map((name): Stored => (listed.has(name) ? name : UNLISTED)),
+  return {
+    ...kindOf<string>(Schema.Literals([...listed, UNLISTED]), (value) =>
+      Effect.succeed(
+        Option.liftPredicate(Predicate.isString)(value).pipe(
+          Option.map((name): Stored => (listed.has(name) ? name : UNLISTED)),
+        ),
       ),
     ),
-  );
+    words: Option.some(new Set([...listed, UNLISTED])),
+  };
 };
 
 /** One of a short list the code itself acts on. A value off the list is left out. */
